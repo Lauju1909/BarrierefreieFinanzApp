@@ -1,7 +1,7 @@
 {
-  "version": "6.9.78",
+  "version": "6.9.79",
   "name": "Barrierefreie Finanz-App & Haushaltsbuch",
-  "buildDate": "2026-11-11",
+  "buildDate": "2026-12-11",
   "features": [
     "🅿️ Offizielle PayPal-Anbindung (REST-API – Nur Leserechte): Sicheres Einlesen von PayPal-Umsätzen mit Vorab-Prüfung, Duplikatschutz, automatischem Sync beim Start und Demo-Modus",
     "⚙️ Intelligente Auto-Kategorisierung & Selbstlernende Regeln: Automatische Händlerzuordnung (Supermarkt, Tanken, Streaming, Lieferdienst) mit interaktiver Regelverwaltung in den Einstellungen",
