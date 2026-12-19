@@ -718,7 +718,9 @@ const I18N_APP_ELEMENTS = {
   'btn-close-changelog': { de: "<span><strong>Schließen &amp; Weiter zur PIN-Eingabe (Enter)</strong></span>", en: "<span><strong>Close &amp; Proceed to PIN Entry (Enter)</strong></span>" },
   'btn-biometric-unlock': { de: "<span>👆 <strong>Mit Fingerabdruck / Biometrie entsperren</strong></span>", en: "<span>👆 <strong>Unlock with Fingerprint / Biometrics</strong></span>" },
   'edit-tx-split-add-btn': { de: "➕ Weiteren Teilbetrag hinzufügen", en: "➕ Add another split amount" },
-  'btn-end-rec-option': { de: "📅 <strong>Dauerauftrag ab jetzt beenden (Vergangenheit behalten)</strong>", en: "📅 <strong>End standing order from now on (keep history)</strong>" },
+  'btn-end-rec-option': { de: "📅 <strong>Aktuellen Monat behalten (ab nächstem Monat beenden)</strong>", en: "📅 <strong>Keep current month (end from next month)</strong>" },
+  'btn-end-prev-rec-option': { de: "📆 <strong>Ab dem letzten Monat beenden (aktuellen Monat nicht mehr zählen)</strong>", en: "📆 <strong>End after last month (remove from current month)</strong>" },
+  'btn-end-custom-rec-option': { de: "Bis gewählten Monat behalten", en: "Keep until selected month" },
   'btn-delete-rec-option': { de: "🗑️ <strong>Komplett überall löschen (auch in der Vergangenheit)</strong>", en: "🗑️ <strong>Delete completely everywhere (including past)</strong>" },
   'btn-cancel-end-or-delete-rec': { de: "Abbrechen", en: "Cancel" },
   'btn-open-cash-counter-from-modal': { de: "🪙 Zähler", en: "🪙 Counter" },
@@ -8164,49 +8166,82 @@ function openEndOrDeleteRecModal(recId) {
   const idInput = document.getElementById('end-or-delete-rec-id');
   const subText = document.getElementById('end-or-delete-rec-sub');
   const btnEnd = document.getElementById('btn-end-rec-option');
+  const btnEndPrev = document.getElementById('btn-end-prev-rec-option');
+  const customMonthInput = document.getElementById('end-rec-custom-month');
+  const btnEndCustom = document.getElementById('btn-end-custom-rec-option');
   const btnDelete = document.getElementById('btn-delete-rec-option');
   const btnCancel = document.getElementById('btn-cancel-end-or-delete-rec');
   const heading = document.getElementById('end-or-delete-rec-heading');
+  const descCurrent = document.getElementById('end-rec-current-desc');
+  const descPrev = document.getElementById('end-rec-prev-desc');
+
+  const today = new Date();
+  const curY = today.getFullYear();
+  const curM = today.getMonth();
+  const prevDate = new Date(curY, curM - 1, 1);
+  const prevY = prevDate.getFullYear();
+  const prevM = prevDate.getMonth();
+  const nextDate = new Date(curY, curM + 1, 1);
+  const nextY = nextDate.getFullYear();
+  const nextM = nextDate.getMonth();
+
+  const curName = `${MONTH_NAMES[curM]} ${curY}`;
+  const prevName = `${MONTH_NAMES[prevM]} ${prevY}`;
+  const nextName = `${MONTH_NAMES[nextM]} ${nextY}`;
 
   if (idInput) idInput.value = recId;
   if (subText) {
     subText.innerHTML = `Wie möchtest du mit dem Dauerauftrag <strong>"${escapeHTML(recLabel)}"</strong> (${formatCurrency(rec.amount)}) verfahren?`;
   }
+  if (descCurrent) {
+    descCurrent.textContent = `Der aktuellste Monat (${curName}) und alle früheren Monate bleiben erhalten. Ab ${nextName} wird der Dauerauftrag nicht mehr gebucht.`;
+  }
+  if (descPrev) {
+    descPrev.textContent = `Der letzte Monat (${prevName}) bleibt als letzter gültiger Monat erhalten. Ab dem aktuellen Monat (${curName}) und für die Zukunft wird der Dauerauftrag entfernt.`;
+  }
+  if (customMonthInput) {
+    customMonthInput.value = `${prevY}-${String(prevM + 1).padStart(2, '0')}`;
+  }
   if (btnEnd) {
-    btnEnd.setAttribute('aria-label', `Option 1 Empfohlen: Dauerauftrag ${recLabel} (${formatCurrency(rec.amount)}) ab jetzt beenden und Vergangenheit behalten`);
+    btnEnd.setAttribute('aria-label', `Option 1 Empfohlen: Dauerauftrag ${recLabel} (${formatCurrency(rec.amount)}) im aktuellsten Monat ${curName} behalten und erst ab ${nextName} beenden`);
+  }
+  if (btnEndPrev) {
+    btnEndPrev.setAttribute('aria-label', `Option 2: Dauerauftrag ${recLabel} (${formatCurrency(rec.amount)}) nur bis ${prevName} behalten und ab ${curName} löschen`);
   }
   if (btnDelete) {
-    btnDelete.setAttribute('aria-label', `Option 2: Dauerauftrag ${recLabel} (${formatCurrency(rec.amount)}) komplett überall löschen, auch in der Vergangenheit`);
+    btnDelete.setAttribute('aria-label', `Option 3: Dauerauftrag ${recLabel} (${formatCurrency(rec.amount)}) komplett überall löschen, auch in der Vergangenheit`);
   }
 
   const modal = document.getElementById('end-or-delete-rec-modal');
   if (modal) {
     modal.style.display = 'flex';
 
-    // Tastatur-Fokusfalle & Pfeiltasten-Navigation zwischen Beenden, Löschen und Abbrechen
+    // Tastatur-Fokusfalle & Pfeiltasten-Navigation zwischen allen Aktionen
     modal.onkeydown = function(ev) {
-      const buttons = [btnEnd, btnDelete, btnCancel].filter(Boolean);
-      if (buttons.length === 0) return;
-      const idx = buttons.indexOf(document.activeElement);
-      if (ev.key === 'ArrowDown' || ev.key === 'ArrowRight') {
+      const focusables = [btnEnd, btnEndPrev, customMonthInput, btnEndCustom, btnDelete, btnCancel].filter(Boolean);
+      if (focusables.length === 0) return;
+      const idx = focusables.indexOf(document.activeElement);
+      const isTextInput = document.activeElement === customMonthInput;
+
+      if ((ev.key === 'ArrowDown' || (ev.key === 'ArrowRight' && !isTextInput))) {
         ev.preventDefault();
-        const next = buttons[(idx + 1) % buttons.length] || buttons[0];
+        const next = focusables[(idx + 1) % focusables.length] || focusables[0];
         if (next && typeof next.focus === 'function') next.focus();
-      } else if (ev.key === 'ArrowUp' || ev.key === 'ArrowLeft') {
+      } else if ((ev.key === 'ArrowUp' || (ev.key === 'ArrowLeft' && !isTextInput))) {
         ev.preventDefault();
-        const prev = buttons[(idx - 1 + buttons.length) % buttons.length] || buttons[0];
+        const prev = focusables[(idx - 1 + focusables.length) % focusables.length] || focusables[0];
         if (prev && typeof prev.focus === 'function') prev.focus();
       } else if (ev.key === 'Tab') {
         if (ev.shiftKey) {
           if (idx <= 0) {
             ev.preventDefault();
-            const last = buttons[buttons.length - 1];
+            const last = focusables[focusables.length - 1];
             if (last && typeof last.focus === 'function') last.focus();
           }
         } else {
-          if (idx === buttons.length - 1) {
+          if (idx === focusables.length - 1) {
             ev.preventDefault();
-            const first = buttons[0];
+            const first = focusables[0];
             if (first && typeof first.focus === 'function') first.focus();
           }
         }
@@ -8227,7 +8262,7 @@ function openEndOrDeleteRecModal(recId) {
     }
 
     if (typeof announceNVDA === 'function') {
-      announceNVDA(`Dauerauftrag ${recLabel} (${formatCurrency(rec.amount)}) beenden oder löschen geöffnet. Option 1: Ab jetzt beenden. Mit Pfeil runter oder Tab zu Option 2: Komplett überall löschen.`, true);
+      announceNVDA(`Dauerauftrag ${recLabel} (${formatCurrency(rec.amount)}) beenden oder löschen geöffnet. Option 1: Aktuellsten Monat ${curName} behalten. Option 2: Bis letzten Monat ${prevName} behalten. Option 3: Komplett überall löschen.`, true);
     }
   }
 }
@@ -8241,7 +8276,7 @@ function closeEndOrDeleteRecModal() {
   _lastEndOrDeleteRecTriggerEl = null;
 }
 
-async function confirmEndRecurring() {
+async function confirmEndRecurring(mode = 'current') {
   const idInput = document.getElementById('end-or-delete-rec-id');
   if (!idInput) return;
   const recId = idInput.value;
@@ -8249,8 +8284,28 @@ async function confirmEndRecurring() {
   if (!rec) return;
 
   const today = new Date();
-  rec.endYear = today.getFullYear();
-  rec.endMonth = today.getMonth();
+  let targetYear = today.getFullYear();
+  let targetMonth = today.getMonth();
+
+  if (mode === 'previous') {
+    const prevDate = new Date(today.getFullYear(), today.getMonth() - 1, 1);
+    targetYear = prevDate.getFullYear();
+    targetMonth = prevDate.getMonth();
+  } else if (mode === 'custom') {
+    const customInput = document.getElementById('end-rec-custom-month');
+    const val = customInput ? customInput.value : '';
+    const match = /^(\d{4})-(\d{2})$/.exec(val);
+    if (!match) {
+      alert('Bitte wähle einen gültigen Monat aus.');
+      if (customInput) customInput.focus();
+      return;
+    }
+    targetYear = parseInt(match[1], 10);
+    targetMonth = parseInt(match[2], 10) - 1;
+  }
+
+  rec.endYear = targetYear;
+  rec.endMonth = targetMonth;
   rec.updatedAt = Date.now();
 
   await saveStateToEncryptedStorage();
@@ -8258,7 +8313,10 @@ async function confirmEndRecurring() {
   renderSettingsRecurringList();
   updateOverview();
 
-  const msg = `Dauerauftrag "${rec.name || rec.category}" zum Monatsende beendet! Alle vergangenen Monate bleiben unverändert erhalten.`;
+  const endLabel = `${MONTH_NAMES[targetMonth]} ${targetYear}`;
+  const msg = mode === 'current'
+    ? `Dauerauftrag "${rec.name || rec.category}" bleibt im aktuellsten Monat (${endLabel}) erhalten und ist danach beendet!`
+    : `Dauerauftrag "${rec.name || rec.category}" bleibt bis einschließlich ${endLabel} erhalten und ist ab dem Folgemonat gelöscht!`;
   if (typeof announceNVDA === 'function') announceNVDA(msg);
   alert(msg);
 }

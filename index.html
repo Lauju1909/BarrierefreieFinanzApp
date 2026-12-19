@@ -1363,17 +1363,34 @@ Beim Ändern einer Buchung kann die Unterkategorie jetzt direkt angepasst werden
 
     <div style="display: flex; flex-direction: column; gap: 12px; margin-bottom: 18px;">
       <div style="background: rgba(76, 175, 80, 0.08); border-left: 5px solid #4CAF50; padding: 12px 16px; border-radius: 6px;">
-        <strong style="color: #2E7D32; display: block; margin-bottom: 4px;">Option 1 (Empfohlen): Ab jetzt beenden &amp; Historie behalten</strong>
-        <span style="font-size: 14px; color: var(--text-primary); display: block; margin-bottom: 8px;">
-          Alle alten Monate bleiben unverändert in deinen Statistiken und Kontoständen erhalten. Der Dauerauftrag stoppt einfach für alle zukünftigen Monate.
+        <strong style="color: #2E7D32; display: block; margin-bottom: 4px;">Option 1 (Empfohlen): Aktuellen Monat behalten &amp; ab nächstem Monat beenden</strong>
+        <span id="end-rec-current-desc" style="font-size: 14px; color: var(--text-primary); display: block; margin-bottom: 8px;">
+          Der aktuellste Monat und alle alten Monate bleiben unverändert in deinen Statistiken und Kontoständen erhalten. Ab dem nächsten Monat stoppt der Dauerauftrag.
         </span>
-        <button type="button" id="btn-end-rec-option" class="btn btn-primary" onclick="confirmEndRecurring()" style="background-color: #2E7D32; border-color: #1B5E20; width: 100%; font-size: 14px; padding: 10px;">
-          📅 <strong>Dauerauftrag ab jetzt beenden (Vergangenheit behalten)</strong>
+        <button type="button" id="btn-end-rec-option" class="btn btn-primary" onclick="confirmEndRecurring('current')" style="background-color: #2E7D32; border-color: #1B5E20; width: 100%; font-size: 14px; padding: 10px;">
+          📅 <strong>Aktuellen Monat behalten (ab nächstem Monat beenden)</strong>
         </button>
       </div>
 
+      <div style="background: rgba(255, 152, 0, 0.08); border-left: 5px solid #F57C00; padding: 12px 16px; border-radius: 6px;">
+        <strong style="color: #E65100; display: block; margin-bottom: 4px;">Option 2: Bis zum letzten Monat behalten (aktuellen Monat löschen)</strong>
+        <span id="end-rec-prev-desc" style="font-size: 14px; color: var(--text-primary); display: block; margin-bottom: 8px;">
+          Der letzte Monat (Vormonat) bleibt als letzter gültiger Monat erhalten. Ab dem aktuellen Monat und für die Zukunft wird der Dauerauftrag entfernt.
+        </span>
+        <button type="button" id="btn-end-prev-rec-option" class="btn btn-secondary" onclick="confirmEndRecurring('previous')" style="color: #E65100; border-color: #FFB74D; width: 100%; font-size: 14px; padding: 10px; font-weight: bold;">
+          📆 <strong>Ab dem letzten Monat beenden (aktuellen Monat nicht mehr zählen)</strong>
+        </button>
+        <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 10px; padding-top: 8px; border-top: 1px dashed rgba(230, 81, 0, 0.3);">
+          <label for="end-rec-custom-month" style="font-size: 13px; font-weight: bold;">Oder letzter gültiger Monat:</label>
+          <input type="month" id="end-rec-custom-month" style="padding: 5px 8px; border-radius: 4px; border: 1px solid var(--border-color); font-size: 13px;">
+          <button type="button" id="btn-end-custom-rec-option" class="btn btn-secondary" onclick="confirmEndRecurring('custom')" style="font-size: 13px; padding: 6px 12px;">
+            Bis gewählten Monat behalten
+          </button>
+        </div>
+      </div>
+
       <div style="background: rgba(244, 67, 54, 0.08); border-left: 5px solid #F44336; padding: 12px 16px; border-radius: 6px;">
-        <strong style="color: #C62828; display: block; margin-bottom: 4px;">Option 2: Komplett überall löschen (auch in alten Monaten)</strong>
+        <strong style="color: #C62828; display: block; margin-bottom: 4px;">Option 3: Komplett überall löschen (auch in allen alten Monaten)</strong>
         <span style="font-size: 14px; color: var(--text-primary); display: block; margin-bottom: 8px;">
           Entfernt den Dauerauftrag restlos aus allen vergangenen und zukünftigen Monaten. Nur verwenden, falls der Eintrag versehentlich falsch angelegt wurde.
         </span>
