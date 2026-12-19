@@ -6676,6 +6676,26 @@ function getRecurringAmountAndInfo(rec, year, month, dateStr) {
     }
   }
 
+  // B2) Zeitweiser Abo- / Tarifwechsel mit automatischer Rückkehr
+  if (rec.tempPlanActive && rec.tempPlanStartYear !== undefined && rec.tempPlanStartMonth !== undefined
+      && rec.tempPlanEndYear !== undefined && rec.tempPlanEndMonth !== undefined) {
+    const startVal = rec.tempPlanStartYear * 12 + rec.tempPlanStartMonth;
+    const endVal = rec.tempPlanEndYear * 12 + rec.tempPlanEndMonth;
+    if (curVal >= startVal && curVal <= endVal) {
+      const altName = (rec.tempPlanName || '').trim();
+      const origName = rec.name || rec.category || 'Standard';
+      const returnDate = new Date(rec.tempPlanEndYear, rec.tempPlanEndMonth + 1, 1);
+      const returnStr = `${MONTH_NAMES[returnDate.getMonth()]} ${returnDate.getFullYear()}`;
+      return {
+        amount: Number(rec.tempPlanAmount !== undefined ? rec.tempPlanAmount : rec.amount || 0),
+        customName: altName || undefined,
+        suffix: altName
+          ? ` (🔄 Vorübergehend: ${altName} – ab ${returnStr} wieder ${origName})`
+          : ` (🔄 Zeitweiser Tarif bis ${MONTH_NAMES[rec.tempPlanEndMonth]} ${rec.tempPlanEndYear} – ab ${returnStr} wieder ${formatCurrency(rec.amount)})`
+      };
+    }
+  }
+
   // C) Rabatt-Phase mit späterem Normalpreis
   if (rec.discountActive && rec.discountEndYear !== undefined && rec.discountEndMonth !== undefined) {
     const discountEndVal = rec.discountEndYear * 12 + rec.discountEndMonth;
@@ -6725,7 +6745,7 @@ function getRecurringTransactionsForMonth(year, month) {
               amount: calc.amount,
               category: rec.category,
               subcategory: rec.subcategory || '',
-              description: `${rec.name}${calc.suffix} (Wöchentlich)`,
+              description: `${calc.customName || rec.name}${calc.suffix} (Wöchentlich)`,
               costType: 'fixed',
               date: dateStr
             });
@@ -6749,7 +6769,7 @@ function getRecurringTransactionsForMonth(year, month) {
           amount: calc.amount,
           category: rec.category,
           subcategory: rec.subcategory || '',
-          description: `${rec.name}${calc.suffix} (Dauerauftrag / Sparplan)`,
+          description: `${calc.customName || rec.name}${calc.suffix} (Dauerauftrag / Sparplan)`,
           costType: 'fixed',
           date: dateStr
         });
@@ -8113,6 +8133,76 @@ function setQuickPause(months) {
   if (typeof announceNVDA === 'function') {
     announceNVDA(`Pause für ${months} Monat(e) eingestellt (bis ${MONTH_NAMES[d2.getMonth()]} ${y2}).`);
   }
+}
+
+function toggleEditTempPlanSection() {
+  const toggle = document.getElementById('edit-rec-temp-plan-toggle');
+  const section = document.getElementById('edit-rec-temp-plan-section');
+  if (!section) return;
+  const isChecked = toggle ? toggle.checked : false;
+  section.style.display = isChecked ? 'block' : 'none';
+  if (isChecked) {
+    const sEl = document.getElementById('edit-rec-temp-plan-start-month');
+    if (sEl && !sEl.value) {
+      setQuickTempPlan(1);
+    } else {
+      updateEditTempPlanSummary();
+    }
+    if (typeof announceNVDA === 'function') {
+      announceNVDA('Optionen für befristeten Abo- und Preiswechsel eingeblendet.');
+    }
+  }
+}
+
+function setQuickTempPlan(months) {
+  const startEl = document.getElementById('edit-rec-temp-plan-start-month');
+  const endEl = document.getElementById('edit-rec-temp-plan-end-month');
+  if (!startEl || !endEl) return;
+  const baseStr = startEl.value;
+  let d1 = new Date();
+  if (baseStr && /^\d{4}-\d{2}$/.test(baseStr)) {
+    const parts = baseStr.split('-');
+    d1 = new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, 1);
+  } else {
+    startEl.value = `${d1.getFullYear()}-${String(d1.getMonth() + 1).padStart(2, '0')}`;
+  }
+
+  const d2 = new Date(d1.getFullYear(), d1.getMonth() + (months - 1), 1);
+  endEl.value = `${d2.getFullYear()}-${String(d2.getMonth() + 1).padStart(2, '0')}`;
+  updateEditTempPlanSummary();
+
+  if (typeof announceNVDA === 'function') {
+    announceNVDA(`Abo-Wechsel für ${months} Monat(e) eingestellt (bis einschließlich ${MONTH_NAMES[d2.getMonth()]} ${d2.getFullYear()}).`);
+  }
+}
+
+function updateEditTempPlanSummary() {
+  const box = document.getElementById('edit-rec-temp-plan-summary');
+  if (!box) return;
+  const startVal = document.getElementById('edit-rec-temp-plan-start-month')?.value || '';
+  const endVal = document.getElementById('edit-rec-temp-plan-end-month')?.value || '';
+  const altName = (document.getElementById('edit-rec-temp-plan-name')?.value || '').trim();
+  const altAmtRaw = document.getElementById('edit-rec-temp-plan-amount')?.value || '';
+  const origName = (document.getElementById('edit-rec-name')?.value || '').trim() || 'bisheriges Abo';
+  const origAmtRaw = document.getElementById('edit-rec-amount')?.value || '';
+
+  const altAmt = parseCurrencyString(altAmtRaw);
+  const origAmt = parseCurrencyString(origAmtRaw);
+
+  if (!/^\d{4}-\d{2}$/.test(startVal) || !/^\d{4}-\d{2}$/.test(endVal)) {
+    box.textContent = '';
+    return;
+  }
+  const [sy, sm] = startVal.split('-').map(n => parseInt(n, 10));
+  const [ey, em] = endVal.split('-').map(n => parseInt(n, 10));
+  const retDate = new Date(ey, em, 1); // em ist bereits 1-basiert -> +1 Monat!
+  const startLabel = `${MONTH_NAMES[sm - 1]} ${sy}`;
+  const endLabel = `${MONTH_NAMES[em - 1]} ${ey}`;
+  const retLabel = `${MONTH_NAMES[retDate.getMonth()]} ${retDate.getFullYear()}`;
+  const altAmtText = !isNaN(altAmt) ? formatCurrency(altAmt) : 'neuer Preis';
+  const origAmtText = !isNaN(origAmt) ? formatCurrency(origAmt) : 'alter Preis';
+
+  box.textContent = `📅 Von ${startLabel} bis ${endLabel}: ${altName || origName} (${altAmtText}). Ab ${retLabel} automatisch zurück zu "${origName}" (${origAmtText}).`;
 }
 
 function toggleEditEndSection() {
@@ -11132,6 +11222,36 @@ function openEditRecModal(recId) {
     }
   }
 
+  const tempPlanToggle = document.getElementById('edit-rec-temp-plan-toggle');
+  if (tempPlanToggle) {
+    tempPlanToggle.checked = !!rec.tempPlanActive;
+    if (rec.tempPlanActive) {
+      const nameEl = document.getElementById('edit-rec-temp-plan-name');
+      const amtEl = document.getElementById('edit-rec-temp-plan-amount');
+      const sEl = document.getElementById('edit-rec-temp-plan-start-month');
+      const eEl = document.getElementById('edit-rec-temp-plan-end-month');
+      if (nameEl) nameEl.value = rec.tempPlanName || '';
+      if (amtEl) amtEl.value = rec.tempPlanAmount !== undefined ? rec.tempPlanAmount : '';
+      if (sEl && rec.tempPlanStartYear !== undefined && rec.tempPlanStartMonth !== undefined) {
+        sEl.value = `${rec.tempPlanStartYear}-${String(rec.tempPlanStartMonth + 1).padStart(2, '0')}`;
+      }
+      if (eEl && rec.tempPlanEndYear !== undefined && rec.tempPlanEndMonth !== undefined) {
+        eEl.value = `${rec.tempPlanEndYear}-${String(rec.tempPlanEndMonth + 1).padStart(2, '0')}`;
+      }
+    } else {
+      const nameEl = document.getElementById('edit-rec-temp-plan-name');
+      const amtEl = document.getElementById('edit-rec-temp-plan-amount');
+      const sEl = document.getElementById('edit-rec-temp-plan-start-month');
+      const eEl = document.getElementById('edit-rec-temp-plan-end-month');
+      if (nameEl) nameEl.value = '';
+      if (amtEl) amtEl.value = '';
+      if (sEl) sEl.value = '';
+      if (eEl) eEl.value = '';
+    }
+    toggleEditTempPlanSection();
+    updateEditTempPlanSummary();
+  }
+
   const trialToggle = document.getElementById('edit-rec-trial-toggle');
   if (trialToggle) {
     trialToggle.checked = !!rec.trialActive;
@@ -11244,6 +11364,27 @@ async function saveEditedRecurring(e) {
     }
   } else {
     rec.pauseActive = false;
+  }
+
+  // Zeitweiser Abo- / Tarifwechsel mit Rückkehr
+  const tempPlanToggle = document.getElementById('edit-rec-temp-plan-toggle');
+  if (tempPlanToggle && tempPlanToggle.checked) {
+    rec.tempPlanActive = true;
+    rec.tempPlanName = (document.getElementById('edit-rec-temp-plan-name')?.value || '').trim();
+    const parsedTempAmt = parseCurrencyString(document.getElementById('edit-rec-temp-plan-amount')?.value || '');
+    rec.tempPlanAmount = !isNaN(parsedTempAmt) ? parsedTempAmt : rec.amount;
+    const tsVal = document.getElementById('edit-rec-temp-plan-start-month')?.value || '';
+    const teVal = document.getElementById('edit-rec-temp-plan-end-month')?.value || '';
+    if (tsVal.includes('-') && teVal.includes('-')) {
+      const [tsy, tsm] = tsVal.split('-');
+      const [tey, tem] = teVal.split('-');
+      rec.tempPlanStartYear = parseInt(tsy, 10);
+      rec.tempPlanStartMonth = parseInt(tsm, 10) - 1;
+      rec.tempPlanEndYear = parseInt(tey, 10);
+      rec.tempPlanEndMonth = parseInt(tem, 10) - 1;
+    }
+  } else {
+    rec.tempPlanActive = false;
   }
 
   // Gratis-Phase
@@ -12188,6 +12329,8 @@ function renderSettingsRecurringList() {
       statusBadge = `<span style="display: inline-block; padding: 2px 6px; font-size: 11px; font-weight: bold; border-radius: 4px; background: rgba(244, 67, 54, 0.15); color: #C62828; margin-left: 6px;">🔴 Gekündigt zum ${MONTH_NAMES[rec.endMonth]} ${rec.endYear}</span>`;
     } else if (rec.pauseActive && rec.pauseEndYear !== undefined && rec.pauseEndMonth !== undefined) {
       statusBadge = `<span style="display: inline-block; padding: 2px 6px; font-size: 11px; font-weight: bold; border-radius: 4px; background: rgba(255, 193, 7, 0.2); color: #F57F17; margin-left: 6px;">⏸️ Pausiert bis ${MONTH_NAMES[rec.pauseEndMonth]} ${rec.pauseEndYear}</span>`;
+    } else if (rec.tempPlanActive && rec.tempPlanStartYear !== undefined && rec.tempPlanEndYear !== undefined) {
+      statusBadge = `<span style="display: inline-block; padding: 2px 6px; font-size: 11px; font-weight: bold; border-radius: 4px; background: rgba(0, 150, 136, 0.15); color: #00695C; margin-left: 6px;">🔄 ${escapeHTML(rec.tempPlanName || 'Anderer Tarif')} (${formatCurrency(rec.tempPlanAmount)}) bis ${MONTH_NAMES[rec.tempPlanEndMonth]} ${rec.tempPlanEndYear}</span>`;
     } else if (rec.trialActive && rec.trialEndDate) {
       statusBadge = `<span style="display: inline-block; padding: 2px 6px; font-size: 11px; font-weight: bold; border-radius: 4px; background: rgba(156, 39, 176, 0.15); color: #7B1FA2; margin-left: 6px;">🎁 Testphase bis ${formatDateGerman(rec.trialEndDate)}</span>`;
     } else if (rec.discountActive && rec.discountEndYear !== undefined && rec.discountEndMonth !== undefined) {

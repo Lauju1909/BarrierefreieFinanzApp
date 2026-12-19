@@ -1214,6 +1214,49 @@ Beim Ändern einer Buchung kann die Unterkategorie jetzt direkt angepasst werden
   </div>
 </div>
 
+<!-- B2) ZEITWEISE AUF EIN ANDERES ABO / TARIF WECHSELN (MIT AUTOMATISCHER RÜCKKEHR) -->
+<div class="form-group" style="margin-top: 8px; margin-bottom: 8px;">
+  <div style="display: flex; align-items: center; gap: 10px;">
+    <input type="checkbox" id="edit-rec-temp-plan-toggle" onchange="toggleEditTempPlanSection()" style="width: 20px; height: 20px; cursor: pointer;">
+    <label for="edit-rec-temp-plan-toggle" style="cursor: pointer; font-weight: bold; font-size: 14px; margin: 0; color: var(--text-primary);">
+      🔄 Zeitweise auf anderes Abo / anderen Tarif wechseln (danach automatisch zurück)
+    </label>
+  </div>
+</div>
+<div id="edit-rec-temp-plan-section" class="settings-box" style="display: none; border-left: 6px solid #009688; background: rgba(0, 150, 136, 0.07); padding: 12px; border-radius: 8px; margin-bottom: 12px;">
+  <h4 style="margin: 0 0 6px 0; color: #00695C; font-size: 15px;">🔄 Befristeter Abo- &amp; Preiswechsel mit Rückkehr</h4>
+  <p style="font-size: 13px; margin: 0 0 10px 0;">Im gewählten Zeitraum gelten der andere Abo-Name und die anderen Kosten. Ab dem Folgemonat stellt die App automatisch wieder auf dein ursprüngliches Abo und den normalen Preis zurück:</p>
+  <div class="form-row-2">
+    <div class="form-group">
+      <label for="edit-rec-temp-plan-name" class="field-label" style="font-size: 13px;"><strong>Anderes Abo / Tarifname (optional):</strong></label>
+      <input type="text" id="edit-rec-temp-plan-name" class="large-input" placeholder="z. B. Netflix Premium oder Urlaubs-Tarif" oninput="updateEditTempPlanSummary()">
+    </div>
+    <div class="form-group">
+      <label for="edit-rec-temp-plan-amount" class="field-label" style="font-size: 13px;"><strong>Kosten in dieser Zeit (€):</strong></label>
+      <input type="text" inputmode="decimal" data-decimal-input="true" step="0.01" min="0" id="edit-rec-temp-plan-amount" class="large-input" placeholder="z. B. 19,99" oninput="updateEditTempPlanSummary()">
+    </div>
+  </div>
+  <div class="form-row-2" style="margin-top: 8px;">
+    <div class="form-group">
+      <label for="edit-rec-temp-plan-start-month" class="field-label" style="font-size: 13px;"><strong>Wechsel ab Monat:</strong></label>
+      <input type="month" id="edit-rec-temp-plan-start-month" class="large-input" onchange="updateEditTempPlanSummary()">
+    </div>
+    <div class="form-group">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; flex-wrap: wrap; gap: 4px;">
+        <label for="edit-rec-temp-plan-end-month" class="field-label" style="font-size: 13px; margin: 0;"><strong>Bis einschließlich:</strong></label>
+        <div style="display: flex; gap: 4px;">
+          <button type="button" class="btn btn-secondary" onclick="setQuickTempPlan(1)" style="padding: 2px 6px; font-size: 11px;">1 Mon.</button>
+          <button type="button" class="btn btn-secondary" onclick="setQuickTempPlan(2)" style="padding: 2px 6px; font-size: 11px;">2 Mon.</button>
+          <button type="button" class="btn btn-secondary" onclick="setQuickTempPlan(3)" style="padding: 2px 6px; font-size: 11px;">3 Mon.</button>
+          <button type="button" class="btn btn-secondary" onclick="setQuickTempPlan(6)" style="padding: 2px 6px; font-size: 11px;">6 Mon.</button>
+        </div>
+      </div>
+      <input type="month" id="edit-rec-temp-plan-end-month" class="large-input" onchange="updateEditTempPlanSummary()">
+    </div>
+  </div>
+  <div id="edit-rec-temp-plan-summary" aria-live="polite" style="margin-top: 8px; font-size: 13px; color: #004D40; font-weight: bold;"></div>
+</div>
+
 <!-- C) GRATIS-ZEITRAUM / PROBE-ABO -->
 <div class="form-group" style="margin-top: 8px; margin-bottom: 8px;">
   <div style="display: flex; align-items: center; gap: 10px;">
