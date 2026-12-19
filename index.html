@@ -1224,12 +1224,12 @@ Beim Ändern einer Buchung kann die Unterkategorie jetzt direkt angepasst werden
   </div>
 </div>
 <div id="edit-rec-temp-plan-section" class="settings-box" style="display: none; border-left: 6px solid #009688; background: rgba(0, 150, 136, 0.07); padding: 12px; border-radius: 8px; margin-bottom: 12px;">
-  <h4 style="margin: 0 0 6px 0; color: #00695C; font-size: 15px;">🔄 Befristeter Abo- &amp; Preiswechsel mit Rückkehr</h4>
-  <p style="font-size: 13px; margin: 0 0 10px 0;">Im gewählten Zeitraum gelten der andere Abo-Name und die anderen Kosten. Ab dem Folgemonat stellt die App automatisch wieder auf dein ursprüngliches Abo und den normalen Preis zurück:</p>
+  <h4 style="margin: 0 0 6px 0; color: #00695C; font-size: 15px;">🔄 Abo-, Preis- &amp; Intervallwechsel (z. B. Monats- auf Jahres-Abo)</h4>
+  <p style="font-size: 13px; margin: 0 0 10px 0;">Ändere Abo-Name, Kosten oder Intervall (z. B. von Monatlich auf Jährlich) – entweder vorübergehend mit automatischer Rückkehr oder dauerhaft ab einem Zeitpunkt:</p>
   <div class="form-row-2">
     <div class="form-group">
       <label for="edit-rec-temp-plan-name" class="field-label" style="font-size: 13px;"><strong>Anderes Abo / Tarifname (optional):</strong></label>
-      <input type="text" id="edit-rec-temp-plan-name" class="large-input" placeholder="z. B. Netflix Premium oder Urlaubs-Tarif" oninput="updateEditTempPlanSummary()">
+      <input type="text" id="edit-rec-temp-plan-name" class="large-input" placeholder="z. B. Netflix Premium oder Jahres-Abo" oninput="updateEditTempPlanSummary()">
     </div>
     <div class="form-group">
       <label for="edit-rec-temp-plan-amount" class="field-label" style="font-size: 13px;"><strong>Kosten in dieser Zeit (€):</strong></label>
@@ -1238,17 +1238,37 @@ Beim Ändern einer Buchung kann die Unterkategorie jetzt direkt angepasst werden
   </div>
   <div class="form-row-2" style="margin-top: 8px;">
     <div class="form-group">
+      <label for="edit-rec-temp-plan-interval" class="field-label" style="font-size: 13px;"><strong>Neues Intervall / Abo-Art:</strong></label>
+      <select id="edit-rec-temp-plan-interval" class="large-select" onchange="updateEditTempPlanSummary()">
+        <option value="same">Unverändert (wie bisher)</option>
+        <option value="weekly">Wöchentlich</option>
+        <option value="monthly">Monatlich (Monats-Abo)</option>
+        <option value="quarterly">Vierteljährlich</option>
+        <option value="halfyear">Halbjährlich</option>
+        <option value="yearly">Jährlich (Jahres-Abo)</option>
+      </select>
+    </div>
+    <div class="form-group">
+      <label for="edit-rec-temp-plan-mode" class="field-label" style="font-size: 13px;"><strong>Dauer des Wechsels:</strong></label>
+      <select id="edit-rec-temp-plan-mode" class="large-select" onchange="toggleEditTempPlanMode()">
+        <option value="temporary">Befristet (danach automatisch zurück)</option>
+        <option value="permanent">Dauerhaft ab Startmonat wechseln</option>
+      </select>
+    </div>
+  </div>
+  <div class="form-row-2" style="margin-top: 8px;">
+    <div class="form-group">
       <label for="edit-rec-temp-plan-start-month" class="field-label" style="font-size: 13px;"><strong>Wechsel ab Monat:</strong></label>
       <input type="month" id="edit-rec-temp-plan-start-month" class="large-input" onchange="updateEditTempPlanSummary()">
     </div>
-    <div class="form-group">
+    <div class="form-group" id="edit-rec-temp-plan-end-group">
       <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; flex-wrap: wrap; gap: 4px;">
         <label for="edit-rec-temp-plan-end-month" class="field-label" style="font-size: 13px; margin: 0;"><strong>Bis einschließlich:</strong></label>
         <div style="display: flex; gap: 4px;">
           <button type="button" class="btn btn-secondary" onclick="setQuickTempPlan(1)" style="padding: 2px 6px; font-size: 11px;">1 Mon.</button>
-          <button type="button" class="btn btn-secondary" onclick="setQuickTempPlan(2)" style="padding: 2px 6px; font-size: 11px;">2 Mon.</button>
           <button type="button" class="btn btn-secondary" onclick="setQuickTempPlan(3)" style="padding: 2px 6px; font-size: 11px;">3 Mon.</button>
           <button type="button" class="btn btn-secondary" onclick="setQuickTempPlan(6)" style="padding: 2px 6px; font-size: 11px;">6 Mon.</button>
+          <button type="button" class="btn btn-secondary" onclick="setQuickTempPlan(12)" style="padding: 2px 6px; font-size: 11px;">1 Jahr</button>
         </div>
       </div>
       <input type="month" id="edit-rec-temp-plan-end-month" class="large-input" onchange="updateEditTempPlanSummary()">
@@ -3502,6 +3522,75 @@ Beim Ändern einer Buchung kann die Unterkategorie jetzt direkt angepasst werden
     <label for="exp-rec-discount-regular" class="field-label" style="font-size: 13px;"><strong>Regulärer Preis danach (€):</strong></label>
     <input type="text" inputmode="decimal" data-decimal-input="true" step="0.01" min="0" id="exp-rec-discount-regular" class="large-input" placeholder="z. B. 39.99">
   </div>
+</div>
+
+<!-- 2b. OPTION: SPÄTERER ODER ZEITWEISER ABO-/TARIFWECHSEL -->
+<div class="form-group" style="margin-top: 8px; margin-bottom: 8px;">
+  <div style="display: flex; align-items: center; gap: 10px;">
+    <input type="checkbox" id="exp-rec-temp-plan-toggle" onchange="toggleExpTempPlanSection()" style="width: 20px; height: 20px; cursor: pointer;">
+    <label for="exp-rec-temp-plan-toggle" style="cursor: pointer; font-weight: bold; font-size: 14px; margin: 0; color: var(--text-primary);">
+      🔄 Späterer oder zeitweiser Abo-/Tarifwechsel (z. B. nach 4 Jahren oder X Wochen ändern)
+    </label>
+  </div>
+</div>
+<div id="exp-rec-temp-plan-section" class="settings-box" style="display: none; border-left: 6px solid #009688; background: rgba(0, 150, 136, 0.07); padding: 12px; border-radius: 8px; margin-bottom: 12px;">
+  <h4 style="margin: 0 0 6px 0; color: #00695C; font-size: 15px;">🔄 Abo-Wechsel nach Zeit (Wochen / Monate / Jahre)</h4>
+  <p style="font-size: 13px; margin: 0 0 10px 0;">Lege fest, nach welcher Zeit sich das Abo, die Kosten oder das Intervall (z. B. auf Jahres-Abo) ändern sollen – befristet mit Rückkehr oder dauerhaft:</p>
+  <div class="form-row-2">
+    <div class="form-group">
+      <label for="exp-rec-temp-plan-name" class="field-label" style="font-size: 13px;"><strong>Anderes Abo / Tarifname (optional):</strong></label>
+      <input type="text" id="exp-rec-temp-plan-name" class="large-input" placeholder="z. B. Premium-Tarif oder Jahres-Abo" oninput="updateExpTempPlanSummary()">
+    </div>
+    <div class="form-group">
+      <label for="exp-rec-temp-plan-amount" class="field-label" style="font-size: 13px;"><strong>Kosten im anderen Abo (€):</strong></label>
+      <input type="text" inputmode="decimal" data-decimal-input="true" step="0.01" min="0" id="exp-rec-temp-plan-amount" class="large-input" placeholder="z. B. 99,99" oninput="updateExpTempPlanSummary()">
+    </div>
+  </div>
+  <div class="form-row-2" style="margin-top: 8px;">
+    <div class="form-group">
+      <label for="exp-rec-temp-plan-interval" class="field-label" style="font-size: 13px;"><strong>Neues Intervall / Abo-Art:</strong></label>
+      <select id="exp-rec-temp-plan-interval" class="large-select" onchange="updateExpTempPlanSummary()">
+        <option value="same">Unverändert (wie oben gewählt)</option>
+        <option value="weekly">Wöchentlich</option>
+        <option value="monthly">Monatlich (Monats-Abo)</option>
+        <option value="quarterly">Vierteljährlich</option>
+        <option value="halfyear">Halbjährlich</option>
+        <option value="yearly">Jährlich (Jahres-Abo)</option>
+      </select>
+    </div>
+    <div class="form-group">
+      <label for="exp-rec-temp-plan-mode" class="field-label" style="font-size: 13px;"><strong>Wie lange gilt das andere Abo?</strong></label>
+      <select id="exp-rec-temp-plan-mode" class="large-select" onchange="toggleExpTempPlanMode()">
+        <option value="temporary">Befristet (danach automatisch zurück)</option>
+        <option value="permanent">Dauerhaft ab diesem Zeitpunkt</option>
+      </select>
+    </div>
+  </div>
+  <div class="form-row-2" style="margin-top: 8px;">
+    <div class="form-group">
+      <label for="exp-rec-temp-plan-delay-val" class="field-label" style="font-size: 13px;"><strong>Änderung startet nach:</strong></label>
+      <div style="display: flex; gap: 6px;">
+        <input type="number" id="exp-rec-temp-plan-delay-val" class="large-input" value="1" min="0" style="width: 90px;" oninput="updateExpTempPlanSummary()">
+        <select id="exp-rec-temp-plan-delay-unit" class="large-select" onchange="updateExpTempPlanSummary()">
+          <option value="weeks">Woche(n)</option>
+          <option value="months" selected>Monat(e)</option>
+          <option value="years">Jahr(e)</option>
+        </select>
+      </div>
+    </div>
+    <div class="form-group" id="exp-rec-temp-plan-dur-group">
+      <label for="exp-rec-temp-plan-dur-val" class="field-label" style="font-size: 13px;"><strong>Dauer (danach wieder zurück):</strong></label>
+      <div style="display: flex; gap: 6px;">
+        <input type="number" id="exp-rec-temp-plan-dur-val" class="large-input" value="3" min="1" style="width: 90px;" oninput="updateExpTempPlanSummary()">
+        <select id="exp-rec-temp-plan-dur-unit" class="large-select" onchange="updateExpTempPlanSummary()">
+          <option value="weeks">Woche(n)</option>
+          <option value="months" selected>Monat(e)</option>
+          <option value="years">Jahr(e)</option>
+        </select>
+      </div>
+    </div>
+  </div>
+  <div id="exp-rec-temp-plan-summary" aria-live="polite" style="margin-top: 8px; font-size: 13px; color: #004D40; font-weight: bold;"></div>
 </div>
 
 <!-- 3. OPTION: VERTRAGS- & KÜNDIGUNGSDETAILS -->

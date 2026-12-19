@@ -6616,6 +6616,30 @@ function setYearToCurrent() {
 // ----------------------------------------------------------------------------
 // 7. DAUERAUFTRÄGE LOGIK & BERECHNUNGEN
 // ----------------------------------------------------------------------------
+function isTempPlanActiveInMonth(rec, year, month, dateStr) {
+  if (!rec || !rec.tempPlanActive) return false;
+  if (rec.tempPlanStartYear === undefined || rec.tempPlanStartMonth === undefined) return false;
+  if (dateStr && rec.tempPlanStartDate) {
+    if (dateStr < rec.tempPlanStartDate) return false;
+    if (rec.tempPlanPermanent) return true;
+    if (rec.tempPlanEndDate) return dateStr <= rec.tempPlanEndDate;
+  }
+  const curVal = year * 12 + month;
+  const startVal = rec.tempPlanStartYear * 12 + rec.tempPlanStartMonth;
+  if (curVal < startVal) return false;
+  if (rec.tempPlanPermanent) return true;
+  if (rec.tempPlanEndYear === undefined || rec.tempPlanEndMonth === undefined) return false;
+  const endVal = rec.tempPlanEndYear * 12 + rec.tempPlanEndMonth;
+  return curVal <= endVal;
+}
+
+function getEffectiveRecurringInterval(rec, year, month) {
+  if (isTempPlanActiveInMonth(rec, year, month) && rec.tempPlanInterval && rec.tempPlanInterval !== 'same') {
+    return rec.tempPlanInterval;
+  }
+  return rec.interval;
+}
+
 function isRecurringDueInMonth(rec, year, month) {
   if (!rec.active && rec.active !== undefined) return false;
   const startY = rec.startYear !== undefined ? rec.startYear : 2025;
@@ -6641,14 +6665,19 @@ function isRecurringDueInMonth(rec, year, month) {
     }
   }
 
-  if (rec.interval === 'weekly' || rec.interval === 'monthly') return true;
-  if (rec.interval === 'yearly') return parseInt(rec.yearlyMonth !== undefined ? rec.yearlyMonth : startM, 10) === month;
-  if (rec.interval === 'quarterly') {
-    const startMOffset = parseInt(rec.yearlyMonth !== undefined ? rec.yearlyMonth : startM, 10) % 3;
+  const effInterval = getEffectiveRecurringInterval(rec, year, month);
+  const anchorM = (effInterval !== rec.interval && rec.tempPlanStartMonth !== undefined)
+    ? rec.tempPlanStartMonth
+    : (rec.yearlyMonth !== undefined ? rec.yearlyMonth : startM);
+
+  if (effInterval === 'weekly' || effInterval === 'monthly') return true;
+  if (effInterval === 'yearly') return parseInt(anchorM, 10) === month;
+  if (effInterval === 'quarterly') {
+    const startMOffset = parseInt(anchorM, 10) % 3;
     return (month % 3) === startMOffset;
   }
-  if (rec.interval === 'halfyear') {
-    const startMOffset = parseInt(rec.yearlyMonth !== undefined ? rec.yearlyMonth : startM, 10) % 6;
+  if (effInterval === 'halfyear') {
+    const startMOffset = parseInt(anchorM, 10) % 6;
     return (month % 6) === startMOffset;
   }
   return true;
@@ -6676,24 +6705,34 @@ function getRecurringAmountAndInfo(rec, year, month, dateStr) {
     }
   }
 
-  // B2) Zeitweiser Abo- / Tarifwechsel mit automatischer Rückkehr
-  if (rec.tempPlanActive && rec.tempPlanStartYear !== undefined && rec.tempPlanStartMonth !== undefined
-      && rec.tempPlanEndYear !== undefined && rec.tempPlanEndMonth !== undefined) {
-    const startVal = rec.tempPlanStartYear * 12 + rec.tempPlanStartMonth;
-    const endVal = rec.tempPlanEndYear * 12 + rec.tempPlanEndMonth;
-    if (curVal >= startVal && curVal <= endVal) {
-      const altName = (rec.tempPlanName || '').trim();
-      const origName = rec.name || rec.category || 'Standard';
-      const returnDate = new Date(rec.tempPlanEndYear, rec.tempPlanEndMonth + 1, 1);
-      const returnStr = `${MONTH_NAMES[returnDate.getMonth()]} ${returnDate.getFullYear()}`;
+  // B2) Zeitweiser oder späterer Abo- / Tarifwechsel (mit optionaler Rückkehr)
+  if (isTempPlanActiveInMonth(rec, year, month, dateStr)) {
+    const altName = (rec.tempPlanName || '').trim();
+    const origName = rec.name || rec.category || 'Standard';
+    const intervalLabels = { weekly: 'Wöchentlich', monthly: 'Monatlich', quarterly: 'Vierteljährlich', halfyear: 'Halbjährlich', yearly: 'Jährlich' };
+    const intInfo = (rec.tempPlanInterval && rec.tempPlanInterval !== 'same' && rec.tempPlanInterval !== rec.interval)
+      ? `, ${intervalLabels[rec.tempPlanInterval] || rec.tempPlanInterval}`
+      : '';
+    if (rec.tempPlanPermanent) {
       return {
         amount: Number(rec.tempPlanAmount !== undefined ? rec.tempPlanAmount : rec.amount || 0),
         customName: altName || undefined,
         suffix: altName
-          ? ` (🔄 Vorübergehend: ${altName} – ab ${returnStr} wieder ${origName})`
-          : ` (🔄 Zeitweiser Tarif bis ${MONTH_NAMES[rec.tempPlanEndMonth]} ${rec.tempPlanEndYear} – ab ${returnStr} wieder ${formatCurrency(rec.amount)})`
+          ? ` (🔄 Gewechselt zu: ${altName}${intInfo})`
+          : ` (🔄 Geänderter Tarif${intInfo})`
       };
     }
+    const returnDate = new Date(rec.tempPlanEndYear, rec.tempPlanEndMonth + 1, 1);
+    const returnStr = rec.tempPlanEndDate
+      ? `ab ${formatDateGerman(rec.tempPlanEndDate)} wieder ${origName}`
+      : `ab ${MONTH_NAMES[returnDate.getMonth()]} ${returnDate.getFullYear()} wieder ${origName}`;
+    return {
+      amount: Number(rec.tempPlanAmount !== undefined ? rec.tempPlanAmount : rec.amount || 0),
+      customName: altName || undefined,
+      suffix: altName
+        ? ` (🔄 Vorübergehend: ${altName}${intInfo} – ${returnStr})`
+        : ` (🔄 Zeitweiser Tarif${intInfo} – ${returnStr} ${formatCurrency(rec.amount)})`
+    };
   }
 
   // C) Rabatt-Phase mit späterem Normalpreis
@@ -6724,7 +6763,8 @@ function getRecurringTransactionsForMonth(year, month) {
 
   appState.recurring.forEach(rec => {
     if (isRecurringDueInMonth(rec, year, month)) {
-      if (rec.interval === 'weekly') {
+      const effInterval = getEffectiveRecurringInterval(rec, year, month);
+      if (effInterval === 'weekly') {
         const targetWeekday = parseInt(rec.weekday !== undefined ? rec.weekday : 5, 10);
         for (let d = 1; d <= daysInMonth; d++) {
           const dateObj = new Date(year, month, d);
@@ -8146,12 +8186,20 @@ function toggleEditTempPlanSection() {
     if (sEl && !sEl.value) {
       setQuickTempPlan(1);
     } else {
+      toggleEditTempPlanMode();
       updateEditTempPlanSummary();
     }
     if (typeof announceNVDA === 'function') {
-      announceNVDA('Optionen für befristeten Abo- und Preiswechsel eingeblendet.');
+      announceNVDA('Optionen für Abo-, Preis- und Intervallwechsel eingeblendet.');
     }
   }
+}
+
+function toggleEditTempPlanMode() {
+  const mode = document.getElementById('edit-rec-temp-plan-mode')?.value || 'temporary';
+  const endGroup = document.getElementById('edit-rec-temp-plan-end-group');
+  if (endGroup) endGroup.style.display = mode === 'permanent' ? 'none' : '';
+  updateEditTempPlanSummary();
 }
 
 function setQuickTempPlan(months) {
@@ -8183,26 +8231,135 @@ function updateEditTempPlanSummary() {
   const endVal = document.getElementById('edit-rec-temp-plan-end-month')?.value || '';
   const altName = (document.getElementById('edit-rec-temp-plan-name')?.value || '').trim();
   const altAmtRaw = document.getElementById('edit-rec-temp-plan-amount')?.value || '';
+  const altInterval = document.getElementById('edit-rec-temp-plan-interval')?.value || 'same';
+  const mode = document.getElementById('edit-rec-temp-plan-mode')?.value || 'temporary';
   const origName = (document.getElementById('edit-rec-name')?.value || '').trim() || 'bisheriges Abo';
   const origAmtRaw = document.getElementById('edit-rec-amount')?.value || '';
 
+  const intNames = { same: '', weekly: 'Wöchentlich', monthly: 'Monatlich', quarterly: 'Vierteljährlich', halfyear: 'Halbjährlich', yearly: 'Jährlich' };
+  const intText = intNames[altInterval] ? `, ${intNames[altInterval]}` : '';
+
   const altAmt = parseCurrencyString(altAmtRaw);
   const origAmt = parseCurrencyString(origAmtRaw);
+  const altAmtText = !isNaN(altAmt) ? formatCurrency(altAmt) : 'neuer Preis';
+  const origAmtText = !isNaN(origAmt) ? formatCurrency(origAmt) : 'alter Preis';
 
-  if (!/^\d{4}-\d{2}$/.test(startVal) || !/^\d{4}-\d{2}$/.test(endVal)) {
+  if (!/^\d{4}-\d{2}$/.test(startVal)) {
     box.textContent = '';
     return;
   }
   const [sy, sm] = startVal.split('-').map(n => parseInt(n, 10));
-  const [ey, em] = endVal.split('-').map(n => parseInt(n, 10));
-  const retDate = new Date(ey, em, 1); // em ist bereits 1-basiert -> +1 Monat!
   const startLabel = `${MONTH_NAMES[sm - 1]} ${sy}`;
+
+  if (mode === 'permanent') {
+    box.textContent = `📅 Ab ${startLabel} dauerhaft: ${altName || origName} (${altAmtText}${intText}).`;
+    return;
+  }
+
+  if (!/^\d{4}-\d{2}$/.test(endVal)) {
+    box.textContent = '';
+    return;
+  }
+  const [ey, em] = endVal.split('-').map(n => parseInt(n, 10));
+  const retDate = new Date(ey, em, 1);
   const endLabel = `${MONTH_NAMES[em - 1]} ${ey}`;
   const retLabel = `${MONTH_NAMES[retDate.getMonth()]} ${retDate.getFullYear()}`;
+
+  box.textContent = `📅 Von ${startLabel} bis ${endLabel}: ${altName || origName} (${altAmtText}${intText}). Ab ${retLabel} automatisch zurück zu "${origName}" (${origAmtText}).`;
+}
+
+function toggleExpTempPlanSection() {
+  const toggle = document.getElementById('exp-rec-temp-plan-toggle');
+  const section = document.getElementById('exp-rec-temp-plan-section');
+  if (!section) return;
+  section.style.display = (toggle && toggle.checked) ? 'block' : 'none';
+  if (toggle && toggle.checked) {
+    toggleExpTempPlanMode();
+    updateExpTempPlanSummary();
+    if (typeof announceNVDA === 'function') {
+      announceNVDA('Optionen für späteren oder zeitweisen Abo-Wechsel eingeblendet.');
+    }
+  }
+}
+
+function toggleExpTempPlanMode() {
+  const mode = document.getElementById('exp-rec-temp-plan-mode')?.value || 'temporary';
+  const durGroup = document.getElementById('exp-rec-temp-plan-dur-group');
+  if (durGroup) durGroup.style.display = mode === 'permanent' ? 'none' : '';
+  updateExpTempPlanSummary();
+}
+
+function computeExpTempPlanDates(baseYear, baseMonth, baseDay) {
+  const delayVal = Math.max(0, parseInt(document.getElementById('exp-rec-temp-plan-delay-val')?.value || '0', 10) || 0);
+  const delayUnit = document.getElementById('exp-rec-temp-plan-delay-unit')?.value || 'months';
+  const durVal = Math.max(1, parseInt(document.getElementById('exp-rec-temp-plan-dur-val')?.value || '1', 10) || 1);
+  const durUnit = document.getElementById('exp-rec-temp-plan-dur-unit')?.value || 'months';
+  const mode = document.getElementById('exp-rec-temp-plan-mode')?.value || 'temporary';
+
+  const startD = new Date(baseYear, baseMonth, baseDay || 1);
+  if (delayUnit === 'weeks') startD.setDate(startD.getDate() + delayVal * 7);
+  else if (delayUnit === 'months') startD.setMonth(startD.getMonth() + delayVal);
+  else if (delayUnit === 'years') startD.setFullYear(startD.getFullYear() + delayVal);
+
+  const fmtIso = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const out = {
+    tempPlanPermanent: mode === 'permanent',
+    tempPlanStartYear: startD.getFullYear(),
+    tempPlanStartMonth: startD.getMonth(),
+    tempPlanStartDate: fmtIso(startD)
+  };
+
+  if (mode !== 'permanent') {
+    const endD = new Date(startD.getTime());
+    if (durUnit === 'weeks') {
+      endD.setDate(endD.getDate() + durVal * 7);
+    } else if (durUnit === 'months') {
+      endD.setMonth(endD.getMonth() + durVal - 1);
+      endD.setDate(new Date(endD.getFullYear(), endD.getMonth() + 1, 0).getDate());
+    } else if (durUnit === 'years') {
+      endD.setFullYear(endD.getFullYear() + durVal);
+      endD.setMonth(endD.getMonth() - 1);
+      endD.setDate(new Date(endD.getFullYear(), endD.getMonth() + 1, 0).getDate());
+    }
+    out.tempPlanEndYear = endD.getFullYear();
+    out.tempPlanEndMonth = endD.getMonth();
+    out.tempPlanEndDate = fmtIso(endD);
+  }
+  return out;
+}
+
+function updateExpTempPlanSummary() {
+  const box = document.getElementById('exp-rec-temp-plan-summary');
+  if (!box) return;
+  const now = new Date();
+  let baseY = now.getFullYear(), baseM = now.getMonth();
+  const smVal = document.getElementById('exp-start-month')?.value;
+  if (smVal && smVal.includes('-')) {
+    const p = smVal.split('-');
+    baseY = parseInt(p[0], 10);
+    baseM = parseInt(p[1], 10) - 1;
+  }
+  const baseDay = parseInt(document.getElementById('exp-rec-day')?.value || now.getDate(), 10) || 1;
+  const dates = computeExpTempPlanDates(baseY, baseM, baseDay);
+
+  const altName = (document.getElementById('exp-rec-temp-plan-name')?.value || '').trim();
+  const altAmt = parseCurrencyString(document.getElementById('exp-rec-temp-plan-amount')?.value || '');
+  const altInt = document.getElementById('exp-rec-temp-plan-interval')?.value || 'same';
+  const origName = (document.getElementById('exp-desc')?.value || '').trim() || 'Ursprungs-Abo';
+  const origAmt = parseCurrencyString(document.getElementById('exp-amount')?.value || '');
+
+  const intNames = { same: '', weekly: 'Wöchentlich', monthly: 'Monatlich', quarterly: 'Vierteljährlich', halfyear: 'Halbjährlich', yearly: 'Jährlich' };
+  const intText = intNames[altInt] ? `, ${intNames[altInt]}` : '';
   const altAmtText = !isNaN(altAmt) ? formatCurrency(altAmt) : 'neuer Preis';
   const origAmtText = !isNaN(origAmt) ? formatCurrency(origAmt) : 'alter Preis';
+  const startStr = formatDateGerman(dates.tempPlanStartDate);
 
-  box.textContent = `📅 Von ${startLabel} bis ${endLabel}: ${altName || origName} (${altAmtText}). Ab ${retLabel} automatisch zurück zu "${origName}" (${origAmtText}).`;
+  if (dates.tempPlanPermanent) {
+    box.textContent = `📅 Ab ${startStr} dauerhaft: ${altName || origName} (${altAmtText}${intText}).`;
+  } else {
+    const endStr = formatDateGerman(dates.tempPlanEndDate);
+    box.textContent = `📅 Von ${startStr} bis ${endStr}: ${altName || origName} (${altAmtText}${intText}). Danach automatisch zurück zu "${origName}" (${origAmtText}).`;
+  }
 }
 
 function toggleEditEndSection() {
@@ -8537,6 +8694,11 @@ function resetExpenseFormState() {
   if (contractReset) {
     contractReset.checked = false;
     toggleContractSection('exp');
+  }
+  const tempPlanReset = document.getElementById('exp-rec-temp-plan-toggle');
+  if (tempPlanReset) {
+    tempPlanReset.checked = false;
+    toggleExpTempPlanSection();
   }
 
   currentExpenseReceipt = null;
@@ -9028,6 +9190,22 @@ async function handleAddExpense(e) {
         contractNotes: (document.getElementById('exp-rec-notes').value || '').trim()
       };
     }
+
+    const expTempToggle = document.getElementById('exp-rec-temp-plan-toggle');
+    let tempPlanData = {};
+    if (expTempToggle && expTempToggle.checked) {
+      const startY = recStartYear !== undefined ? recStartYear : new Date().getFullYear();
+      const startM = recStartMonth !== undefined ? recStartMonth : new Date().getMonth();
+      const dates = computeExpTempPlanDates(startY, startM, day);
+      const parsedAltAmt = parseCurrencyString(document.getElementById('exp-rec-temp-plan-amount')?.value || '');
+      tempPlanData = {
+        tempPlanActive: true,
+        tempPlanName: (document.getElementById('exp-rec-temp-plan-name')?.value || '').trim(),
+        tempPlanAmount: !isNaN(parsedAltAmt) ? parsedAltAmt : amount,
+        tempPlanInterval: document.getElementById('exp-rec-temp-plan-interval')?.value || 'same',
+        ...dates
+      };
+    }
     
     if (isSplit) {
       const splitId = `split_rec_${Date.now()}`;
@@ -9057,7 +9235,8 @@ async function handleAddExpense(e) {
           active: true,
           ...trialData,
           ...discountData,
-          ...contractData
+          ...contractData,
+          ...tempPlanData
         });
       });
       announceNVDA(`Dauerhafte Ausgabe ${category} über ${formatCurrency(amount)} aufgeteilt auf ${splitRowsValid.length} Konten gespeichert!`);
@@ -9078,7 +9257,8 @@ async function handleAddExpense(e) {
         active: true,
         ...trialData,
         ...discountData,
-        ...contractData
+        ...contractData,
+        ...tempPlanData
       });
       announceNVDA(`Dauerhafte Ausgabe ${category} über ${formatCurrency(amount)} gespeichert!`);
     }
@@ -11225,13 +11405,17 @@ function openEditRecModal(recId) {
   const tempPlanToggle = document.getElementById('edit-rec-temp-plan-toggle');
   if (tempPlanToggle) {
     tempPlanToggle.checked = !!rec.tempPlanActive;
+    const nameEl = document.getElementById('edit-rec-temp-plan-name');
+    const amtEl = document.getElementById('edit-rec-temp-plan-amount');
+    const intEl = document.getElementById('edit-rec-temp-plan-interval');
+    const modeEl = document.getElementById('edit-rec-temp-plan-mode');
+    const sEl = document.getElementById('edit-rec-temp-plan-start-month');
+    const eEl = document.getElementById('edit-rec-temp-plan-end-month');
     if (rec.tempPlanActive) {
-      const nameEl = document.getElementById('edit-rec-temp-plan-name');
-      const amtEl = document.getElementById('edit-rec-temp-plan-amount');
-      const sEl = document.getElementById('edit-rec-temp-plan-start-month');
-      const eEl = document.getElementById('edit-rec-temp-plan-end-month');
       if (nameEl) nameEl.value = rec.tempPlanName || '';
       if (amtEl) amtEl.value = rec.tempPlanAmount !== undefined ? rec.tempPlanAmount : '';
+      if (intEl) intEl.value = rec.tempPlanInterval || 'same';
+      if (modeEl) modeEl.value = rec.tempPlanPermanent ? 'permanent' : 'temporary';
       if (sEl && rec.tempPlanStartYear !== undefined && rec.tempPlanStartMonth !== undefined) {
         sEl.value = `${rec.tempPlanStartYear}-${String(rec.tempPlanStartMonth + 1).padStart(2, '0')}`;
       }
@@ -11239,16 +11423,15 @@ function openEditRecModal(recId) {
         eEl.value = `${rec.tempPlanEndYear}-${String(rec.tempPlanEndMonth + 1).padStart(2, '0')}`;
       }
     } else {
-      const nameEl = document.getElementById('edit-rec-temp-plan-name');
-      const amtEl = document.getElementById('edit-rec-temp-plan-amount');
-      const sEl = document.getElementById('edit-rec-temp-plan-start-month');
-      const eEl = document.getElementById('edit-rec-temp-plan-end-month');
       if (nameEl) nameEl.value = '';
       if (amtEl) amtEl.value = '';
+      if (intEl) intEl.value = 'same';
+      if (modeEl) modeEl.value = 'temporary';
       if (sEl) sEl.value = '';
       if (eEl) eEl.value = '';
     }
     toggleEditTempPlanSection();
+    toggleEditTempPlanMode();
     updateEditTempPlanSummary();
   }
 
@@ -11366,20 +11549,26 @@ async function saveEditedRecurring(e) {
     rec.pauseActive = false;
   }
 
-  // Zeitweiser Abo- / Tarifwechsel mit Rückkehr
+  // Zeitweiser oder dauerhafter Abo- / Tarif- / Intervallwechsel
   const tempPlanToggle = document.getElementById('edit-rec-temp-plan-toggle');
   if (tempPlanToggle && tempPlanToggle.checked) {
     rec.tempPlanActive = true;
     rec.tempPlanName = (document.getElementById('edit-rec-temp-plan-name')?.value || '').trim();
     const parsedTempAmt = parseCurrencyString(document.getElementById('edit-rec-temp-plan-amount')?.value || '');
     rec.tempPlanAmount = !isNaN(parsedTempAmt) ? parsedTempAmt : rec.amount;
+    rec.tempPlanInterval = document.getElementById('edit-rec-temp-plan-interval')?.value || 'same';
+    rec.tempPlanPermanent = (document.getElementById('edit-rec-temp-plan-mode')?.value === 'permanent');
+    delete rec.tempPlanStartDate;
+    delete rec.tempPlanEndDate;
     const tsVal = document.getElementById('edit-rec-temp-plan-start-month')?.value || '';
     const teVal = document.getElementById('edit-rec-temp-plan-end-month')?.value || '';
-    if (tsVal.includes('-') && teVal.includes('-')) {
+    if (tsVal.includes('-')) {
       const [tsy, tsm] = tsVal.split('-');
-      const [tey, tem] = teVal.split('-');
       rec.tempPlanStartYear = parseInt(tsy, 10);
       rec.tempPlanStartMonth = parseInt(tsm, 10) - 1;
+    }
+    if (!rec.tempPlanPermanent && teVal.includes('-')) {
+      const [tey, tem] = teVal.split('-');
       rec.tempPlanEndYear = parseInt(tey, 10);
       rec.tempPlanEndMonth = parseInt(tem, 10) - 1;
     }
@@ -12329,8 +12518,11 @@ function renderSettingsRecurringList() {
       statusBadge = `<span style="display: inline-block; padding: 2px 6px; font-size: 11px; font-weight: bold; border-radius: 4px; background: rgba(244, 67, 54, 0.15); color: #C62828; margin-left: 6px;">🔴 Gekündigt zum ${MONTH_NAMES[rec.endMonth]} ${rec.endYear}</span>`;
     } else if (rec.pauseActive && rec.pauseEndYear !== undefined && rec.pauseEndMonth !== undefined) {
       statusBadge = `<span style="display: inline-block; padding: 2px 6px; font-size: 11px; font-weight: bold; border-radius: 4px; background: rgba(255, 193, 7, 0.2); color: #F57F17; margin-left: 6px;">⏸️ Pausiert bis ${MONTH_NAMES[rec.pauseEndMonth]} ${rec.pauseEndYear}</span>`;
-    } else if (rec.tempPlanActive && rec.tempPlanStartYear !== undefined && rec.tempPlanEndYear !== undefined) {
-      statusBadge = `<span style="display: inline-block; padding: 2px 6px; font-size: 11px; font-weight: bold; border-radius: 4px; background: rgba(0, 150, 136, 0.15); color: #00695C; margin-left: 6px;">🔄 ${escapeHTML(rec.tempPlanName || 'Anderer Tarif')} (${formatCurrency(rec.tempPlanAmount)}) bis ${MONTH_NAMES[rec.tempPlanEndMonth]} ${rec.tempPlanEndYear}</span>`;
+    } else if (rec.tempPlanActive && rec.tempPlanStartYear !== undefined) {
+      const untilTxt = rec.tempPlanPermanent
+        ? `ab ${MONTH_NAMES[rec.tempPlanStartMonth]} ${rec.tempPlanStartYear}`
+        : `bis ${MONTH_NAMES[rec.tempPlanEndMonth]} ${rec.tempPlanEndYear}`;
+      statusBadge = `<span style="display: inline-block; padding: 2px 6px; font-size: 11px; font-weight: bold; border-radius: 4px; background: rgba(0, 150, 136, 0.15); color: #00695C; margin-left: 6px;">🔄 ${escapeHTML(rec.tempPlanName || 'Anderer Tarif')} (${formatCurrency(rec.tempPlanAmount)}) ${untilTxt}</span>`;
     } else if (rec.trialActive && rec.trialEndDate) {
       statusBadge = `<span style="display: inline-block; padding: 2px 6px; font-size: 11px; font-weight: bold; border-radius: 4px; background: rgba(156, 39, 176, 0.15); color: #7B1FA2; margin-left: 6px;">🎁 Testphase bis ${formatDateGerman(rec.trialEndDate)}</span>`;
     } else if (rec.discountActive && rec.discountEndYear !== undefined && rec.discountEndMonth !== undefined) {
