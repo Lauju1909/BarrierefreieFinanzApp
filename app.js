@@ -918,6 +918,7 @@ const I18N_APP_ELEMENTS = {
   'btn-clean-shopping-done': { de: "🧹 Erledigte aufräumen", en: "🧹 Clean up done items" },
   'btn-clear-shopping-all': { de: "🗑️ Ganze Liste leeren", en: "🗑️ Clear entire list" },
   'heading-sync-view': { de: "📱 Smartphone-Sync (E2E)", en: "📱 Smartphone Sync (E2E)" },
+  'sync-account-heading': { de: "🔐 Sync-Konto (Benutzername & Passwort – Empfohlen)", en: "🔐 Sync Account (Username & Password – Recommended)" },
   'tab-sync-devices-title': { de: "🟢 1. Gekoppelte Geräte", en: "🟢 1. Connected Devices" },
   'tab-sync-pair-title': { de: "🔗 2. Gerät koppeln", en: "🔗 2. Pair New Device" },
   'tab-sync-creds-title': { de: "🆔 3. Kopplungsdaten", en: "🆔 3. Device Credentials" },
@@ -928,6 +929,10 @@ const I18N_APP_ELEMENTS = {
 
 const I18N_APP_PLACEHOLDERS = {
   'pin-input': { de: "z. B. 1234", en: "e.g. 1234" },
+  'sync-account-username': { de: "z. B. laurin.finanzen", en: "e.g. alex.budget" },
+  'sync-account-password': { de: "Sicheres Passwort eingeben", en: "Enter secure password" },
+  'lock-sync-username': { de: "z. B. laurin.finanzen", en: "e.g. alex.budget" },
+  'lock-sync-password': { de: "Mindestens 6 Zeichen", en: "At least 6 characters" },
   'edit-tx-loan-person': { de: "z. B. Peter, Markus, Mama", en: "e.g. Peter, Mark, Mom" },
   'edit-tx-loan-note': { de: "z. B. Kinokarten ausgelegt...", en: "e.g. Covered cinema tickets..." },
   'edit-tx-cat-search': { de: "Tippe z. B. Rewe, Miete, Gehalt...", en: "Type e.g. Walmart, Rent, Salary..." },
@@ -1034,6 +1039,8 @@ const I18N_APP_MESSAGES = {
   peerRepayDeleteConfirm: { de: 'Möchtest du diese Rückzahlung wirklich löschen?', en: 'Do you really want to delete this repayment?' },
   peerLoanSettleConfirm: { de: 'Möchtest du diese Leihgabe wirklich als vollständig beglichen markieren?', en: 'Do you really want to mark this loan as fully settled?' },
   deviceRemoveConfirm: { de: (name) => `Möchtest du das Gerät "${name}" wirklich aus der Kopplungsliste entfernen?`, en: (name) => `Do you really want to remove the device "${name}" from paired devices?` },
+  syncAccountLogoutConfirm: { de: 'Möchtest du dieses Gerät wirklich vom Sync-Konto abmelden?\n\nDeine lokalen Finanzdaten bleiben vollständig erhalten. Du kannst dich jederzeit wieder mit demselben Benutzernamen und Passwort anmelden.', en: 'Do you really want to sign out of the sync account on this device?\n\nYour local financial data will remain completely untouched. You can sign back in anytime with the same username and password.' },
+  syncAccountMasterConfirm: { de: 'ACHTUNG – MASTER-STAND HOCHLADEN:\n\nMöchtest du den exakten Stand dieses Geräts als Master in dein Sync-Konto hochladen?\n\nAlle anderen Geräte, die mit diesem Sync-Konto verbunden sind, übernehmen beim nächsten Start 1:1 diesen Stand.', en: 'WARNING – UPLOAD MASTER STATE:\n\nDo you want to upload this device\'s exact state as the master state to your sync account?\n\nAll other devices signed into this sync account will overwrite their local state 1:1 on their next sync.' },
   symbolsEnabledMsg: { de: 'Symbole und Emojis werden angezeigt.', en: 'Symbols and emojis are now enabled.' },
   symbolsDisabledMsg: { de: 'Symbole und Emojis wurden ausgeschaltet. Reiner Textmodus aktiv.', en: 'Symbols and emojis have been turned off. Pure text mode is now active.' }
 };
@@ -16145,11 +16152,16 @@ function setSyncMode(mode) {
     if (pairedPanel) pairedPanel.style.display = 'block';
     if (desktopBox) desktopBox.style.display = 'none';
     if (mobileBox) mobileBox.style.display = 'none';
+    const acc = (typeof SyncEngine !== 'undefined' && typeof SyncEngine.getSyncAccount === 'function') ? SyncEngine.getSyncAccount() : null;
     const list = getPairedDevicesList();
-    if (list.length > 0) {
+    if (acc && list.length > 0) {
+      announceNVDA(`1. Gekoppelte Geräte geöffnet. Sync-Konto aktiv als ${acc.displayUsername}. Zusätzlich gekoppelt: ${list.map(d => d.name).join(', ')}.`);
+    } else if (acc) {
+      announceNVDA(`1. Gekoppelte Geräte geöffnet. Sync-Konto aktiv als ${acc.displayUsername}. Automatischer Abgleich ohne Zweitgerät ist eingeschaltet.`);
+    } else if (list.length > 0) {
       announceNVDA(`1. Gekoppelte Geräte geöffnet. Verbunden mit: ${list.map(d => d.name).join(', ')}.`);
     } else {
-      announceNVDA('1. Gekoppelte Geräte geöffnet. Aktuell ist noch kein Gerät gekoppelt.');
+      announceNVDA('1. Gekoppelte Geräte geöffnet. Melde dich oben im Sync-Konto mit Benutzername und Passwort an.');
     }
   } else if (normMode === 'connect') {
     if (pairedPanel) pairedPanel.style.display = 'none';
@@ -16273,15 +16285,19 @@ function disconnectSyncPairing() {
   if (targetDevInput) targetDevInput.value = '';
   if (targetCodeInput) targetCodeInput.value = '';
 
-  try {
-    const port = window.__LOCAL_PORT__ || 48123;
-    const headers = (typeof getVaultApiHeaders === 'function') ? getVaultApiHeaders({ 'Content-Type': 'application/json' }) : { 'Content-Type': 'application/json' };
-    fetch(`http://127.0.0.1:${port}/api/save_pairing`, {
-      method: 'POST',
-      headers: headers,
-      body: '{}'
-    }).catch(() => {});
-  } catch(e) {}
+  if (typeof SyncEngine !== 'undefined' && typeof SyncEngine._persistPairingToDisk === 'function') {
+    SyncEngine._persistPairingToDisk([]);
+  } else {
+    try {
+      const port = window.__LOCAL_PORT__ || 48123;
+      const headers = (typeof getVaultApiHeaders === 'function') ? getVaultApiHeaders({ 'Content-Type': 'application/json' }) : { 'Content-Type': 'application/json' };
+      fetch(`http://127.0.0.1:${port}/api/save_pairing`, {
+        method: 'POST',
+        headers: headers,
+        body: '{}'
+      }).catch(() => {});
+    } catch (e) {}
+  }
 
   if (typeof SyncEngine !== 'undefined') {
     SyncEngine.generateNewPairingCode();
@@ -16544,11 +16560,15 @@ function updateSyncConnectedUI() {
 
     if (manualForm) manualForm.style.display = 'block';
   } else {
-    if (noPairedPlaceholder) noPairedPlaceholder.style.display = 'block';
+    const hasAccount = (typeof SyncEngine !== 'undefined' && typeof SyncEngine.hasSyncAccount === 'function') ? SyncEngine.hasSyncAccount() : false;
+    if (noPairedPlaceholder) noPairedPlaceholder.style.display = hasAccount ? 'none' : 'block';
     if (pairedCard) pairedCard.style.display = 'none';
     if (pairedListContainer) pairedListContainer.innerHTML = '';
     if (manualForm) manualForm.style.display = 'block';
   }
+
+  const syncAccount = (typeof SyncEngine !== 'undefined' && typeof SyncEngine.getSyncAccount === 'function') ? SyncEngine.getSyncAccount() : null;
+  const hasAnyAsyncSync = Boolean(syncAccount) || (connected && Boolean(allNamesStr));
 
   // Asynchrone Postfach-Statuskarte aktualisieren
   const mailboxBadge = document.getElementById('sync-mailbox-badge');
@@ -16556,10 +16576,15 @@ function updateSyncConnectedUI() {
   const mailboxLastSync = document.getElementById('sync-mailbox-last-sync-time');
   const mailboxNotice = document.getElementById('sync-mailbox-unpaired-notice');
   const mailboxContent = document.getElementById('sync-mailbox-paired-content');
-  const lastSyncTimeStr = localStorage.getItem('haushaltsbuch_mailbox_last_sync') || syncTime;
+  const lastSyncTimeStr = localStorage.getItem('haushaltsbuch_sync_account_last_sync') || localStorage.getItem('haushaltsbuch_mailbox_last_sync') || syncTime;
 
   if (mailboxBadge) {
-    if (connected && allNamesStr) {
+    if (syncAccount) {
+      mailboxBadge.textContent = `🟢 Sync-Konto aktiv (${syncAccount.displayUsername})`;
+      mailboxBadge.style.color = '#15803d';
+      mailboxBadge.style.background = '#dcfce7';
+      mailboxBadge.style.border = '1px solid #86efac';
+    } else if (connected && allNamesStr) {
       const countLabel = pairedList.length > 1 ? ` (${pairedList.length} Geräte im Verbund)` : '';
       mailboxBadge.textContent = `🟢 Postfach aktiv & gekoppelt${countLabel}`;
       mailboxBadge.style.color = '#15803d';
@@ -16573,14 +16598,24 @@ function updateSyncConnectedUI() {
     }
   }
   if (mailboxDevSpan) {
-    mailboxDevSpan.textContent = allNamesStr || 'Gekoppeltes Partnergerät';
+    if (syncAccount) {
+      const accDevs = (typeof SyncEngine.getKnownAccountDevices === 'function') ? SyncEngine.getKnownAccountDevices() : [];
+      const devLabel = accDevs.length > 0 ? accDevs.map(d => d.name).join(', ') : `Sync-Konto „${syncAccount.displayUsername}“`;
+      mailboxDevSpan.textContent = devLabel;
+    } else {
+      mailboxDevSpan.textContent = allNamesStr || 'Gekoppeltes Partnergerät';
+    }
   }
   if (mailboxLastSync && lastSyncTimeStr) {
     mailboxLastSync.textContent = lastSyncTimeStr;
   }
   if (mailboxNotice && mailboxContent) {
-    mailboxNotice.style.display = (connected && allNamesStr) ? 'none' : 'block';
-    mailboxContent.style.display = (connected && allNamesStr) ? 'block' : 'none';
+    mailboxNotice.style.display = hasAnyAsyncSync ? 'none' : 'block';
+    mailboxContent.style.display = hasAnyAsyncSync ? 'block' : 'none';
+  }
+
+  if (typeof updateSyncAccountUI === 'function') {
+    updateSyncAccountUI();
   }
 }
 
@@ -16928,6 +16963,266 @@ async function handleStartSync(e, forceOverwrite = false) {
   }
 }
 
+// =============================================================================
+// SYNC-KONTO CONTROLLER (BENUTZERNAME & PASSWORT + OFFLINE-UNABHÄNGIGER SYNC)
+// =============================================================================
+function toggleSyncPasswordVisibility(inputId, btnEl) {
+  const input = document.getElementById(inputId);
+  if (!input) return;
+  const isNowVisible = input.type === 'password';
+  input.type = isNowVisible ? 'text' : 'password';
+  if (btnEl) {
+    btnEl.setAttribute('aria-pressed', isNowVisible ? 'true' : 'false');
+    btnEl.textContent = isNowVisible ? '🙈 Verbergen' : '👁️ Zeigen';
+  }
+  if (typeof announceNVDA === 'function') {
+    announceNVDA(isNowVisible ? 'Passwort wird jetzt im Klartext angezeigt.' : 'Passwort ist jetzt verborgen.', true);
+  }
+}
+
+function _setSyncAccountStatusBox(el, state, msg) {
+  if (!el) return;
+  el.style.display = 'block';
+  el.textContent = msg;
+  if (state === 'success') {
+    el.style.background = 'rgba(76, 175, 80, 0.14)';
+    el.style.color = '#15803d';
+    el.style.borderColor = '#86efac';
+  } else if (state === 'error') {
+    el.style.background = 'rgba(239, 68, 68, 0.14)';
+    el.style.color = '#b91c1c';
+    el.style.borderColor = '#fca5a5';
+  } else {
+    el.style.background = 'rgba(33, 150, 243, 0.12)';
+    el.style.color = '#0369a1';
+    el.style.borderColor = '#93c5fd';
+  }
+}
+
+function updateSyncAccountUI() {
+  if (typeof SyncEngine === 'undefined' || typeof SyncEngine.getSyncAccount !== 'function') return;
+  const account = SyncEngine.getSyncAccount();
+  const isLoggedIn = Boolean(account);
+
+  const lastSyncStr = SyncEngine.getPersistentItem('haushaltsbuch_sync_account_last_sync') ||
+                      SyncEngine.getPersistentItem('haushaltsbuch_mailbox_last_sync') ||
+                      'Noch nie';
+  const serverStatusStr = SyncEngine.lastServerStatus ||
+                          (SyncEngine.getPersistentItem('haushaltsbuch_sync_dirty') === 'true'
+                            ? 'Änderungen warten auf Internetverbindung (Auto-Upload aktiv)'
+                            : 'Bereit (automatischer Multi-Server-Abgleich aktiv)');
+
+  // 1. Hauptbereich (#sync-account-card)
+  const badge = document.getElementById('sync-account-badge');
+  const loggedInPanel = document.getElementById('sync-account-logged-in');
+  const loggedOutPanel = document.getElementById('sync-account-logged-out');
+  const userSpan = document.getElementById('sync-account-display-user');
+  const fpSpan = document.getElementById('sync-account-fingerprint');
+  const lastSyncSpan = document.getElementById('sync-account-last-sync');
+  const serverStatusSpan = document.getElementById('sync-account-server-status');
+  const devicesListEl = document.getElementById('sync-account-devices-list');
+
+  if (badge) {
+    if (isLoggedIn) {
+      badge.textContent = `🟢 Angemeldet (${account.displayUsername})`;
+      badge.style.background = '#dcfce7';
+      badge.style.color = '#15803d';
+      badge.style.borderColor = '#86efac';
+    } else {
+      badge.textContent = '⚪ Nicht angemeldet';
+      badge.style.background = '#e2e8f0';
+      badge.style.color = '#334155';
+      badge.style.borderColor = '#94a3b8';
+    }
+  }
+  if (loggedInPanel) loggedInPanel.style.display = isLoggedIn ? 'block' : 'none';
+  if (loggedOutPanel) loggedOutPanel.style.display = isLoggedIn ? 'none' : 'block';
+
+  if (isLoggedIn) {
+    if (userSpan) userSpan.textContent = account.displayUsername;
+    if (fpSpan) fpSpan.textContent = account.fingerprint || '----';
+    if (lastSyncSpan) lastSyncSpan.textContent = lastSyncStr;
+    if (serverStatusSpan) serverStatusSpan.textContent = serverStatusStr;
+
+    if (devicesListEl) {
+      const devs = typeof SyncEngine.getKnownAccountDevices === 'function' ? SyncEngine.getKnownAccountDevices() : [];
+      if (devs.length > 0) {
+        devicesListEl.innerHTML = devs.map(d => {
+          const meta = getDeviceMeta(d);
+          const safeName = escapeHTML(d.name || 'Gerät');
+          const safeTime = escapeHTML(d.timeStr || 'Kürzlich');
+          return `<div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; padding:8px 12px; background:#f8fafc; border:1px solid #cbd5e1; border-radius:6px;">
+            <span style="font-weight:bold; color:#0f172a;">${meta.icon} ${safeName} <span style="font-weight:normal; color:#475569; font-size:12px;">(${meta.label})</span></span>
+            <span style="font-size:12px; color:#475569;">Zuletzt aktiv: ${safeTime}</span>
+          </div>`;
+        }).join('');
+      } else {
+        devicesListEl.innerHTML = '<div style="font-size:14px; color:#64748b; padding:4px 0;">Sobald du dich auf einem weiteren Gerät (z. B. Handy, Laptop oder PC) mit demselben Benutzernamen und Passwort anmeldest, erscheint es hier automatisch.</div>';
+      }
+    }
+  }
+
+  // 2. Lockscreen (#lock-sync-section)
+  const lockConnBox = document.getElementById('lock-sync-account-connected');
+  const lockFormBox = document.getElementById('lock-sync-account-form-box');
+  const lockUserSpan = document.getElementById('lock-sync-account-user');
+  const lockFpSpan = document.getElementById('lock-sync-account-fp');
+  const lockTimeSpan = document.getElementById('lock-sync-account-time');
+
+  if (lockConnBox) lockConnBox.style.display = isLoggedIn ? 'block' : 'none';
+  if (lockFormBox) lockFormBox.style.display = isLoggedIn ? 'none' : 'block';
+  if (isLoggedIn) {
+    if (lockUserSpan) lockUserSpan.textContent = account.displayUsername;
+    if (lockFpSpan) lockFpSpan.textContent = account.fingerprint || '----';
+    if (lockTimeSpan) lockTimeSpan.textContent = lastSyncStr;
+  }
+}
+
+async function handleSyncAccountLogin(e) {
+  if (e && e.preventDefault) e.preventDefault();
+  if (typeof SyncEngine === 'undefined') return;
+
+  const userInput = document.getElementById('sync-account-username');
+  const passInput = document.getElementById('sync-account-password');
+  const customUrlInput = document.getElementById('sync-account-custom-url');
+  const statusEl = document.getElementById('sync-account-status');
+  const btn = document.getElementById('btn-sync-account-login');
+
+  const username = userInput ? userInput.value.trim() : '';
+  const password = passInput ? passInput.value : '';
+  const customServerUrl = customUrlInput ? customUrlInput.value.trim() : '';
+
+  if (username.length < 3 || password.length < 6) {
+    const errMsg = 'Bitte gib einen Benutzernamen (mind. 3 Zeichen) und ein Passwort (mind. 6 Zeichen) ein.';
+    _setSyncAccountStatusBox(statusEl, 'error', '⚠️ ' + errMsg);
+    if (typeof announceNVDA === 'function') announceNVDA(errMsg, true);
+    return;
+  }
+
+  if (btn) btn.disabled = true;
+  _setSyncAccountStatusBox(statusEl, 'connecting', '🔐 Verbinde mit Sync-Konto und suche neuesten Datenstand...');
+
+  try {
+    await SyncEngine.loginSyncAccount(username, password, (state, msg) => {
+      _setSyncAccountStatusBox(statusEl, state, msg);
+    }, { customServerUrl });
+    if (passInput) passInput.value = '';
+    updateSyncConnectedUI();
+  } catch (err) {
+    _setSyncAccountStatusBox(statusEl, 'error', '❌ ' + err.message);
+    if (typeof announceNVDA === 'function') announceNVDA('Anmeldung fehlgeschlagen: ' + err.message, true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function handleLockSyncAccountLogin(e) {
+  if (e && e.preventDefault) e.preventDefault();
+  if (typeof SyncEngine === 'undefined') return;
+
+  const userInput = document.getElementById('lock-sync-username');
+  const passInput = document.getElementById('lock-sync-password');
+  const statusEl = document.getElementById('lock-sync-account-status');
+  const btn = document.getElementById('btn-lock-sync-account-login');
+
+  const username = userInput ? userInput.value.trim() : '';
+  const password = passInput ? passInput.value : '';
+
+  if (username.length < 3 || password.length < 6) {
+    const errMsg = 'Bitte gib Benutzername (mind. 3 Zeichen) und Passwort (mind. 6 Zeichen) ein.';
+    _setSyncAccountStatusBox(statusEl, 'error', '⚠️ ' + errMsg);
+    if (typeof announceNVDA === 'function') announceNVDA(errMsg, true);
+    return;
+  }
+
+  if (btn) btn.disabled = true;
+  _setSyncAccountStatusBox(statusEl, 'connecting', '🔐 Melde Sync-Konto an & hole neuesten Datenstand...');
+
+  try {
+    await SyncEngine.loginSyncAccount(username, password, (state, msg) => {
+      _setSyncAccountStatusBox(statusEl, state, msg);
+    });
+    if (passInput) passInput.value = '';
+    updateSyncConnectedUI();
+  } catch (err) {
+    _setSyncAccountStatusBox(statusEl, 'error', '❌ ' + err.message);
+    if (typeof announceNVDA === 'function') announceNVDA('Sync-Konto Fehler: ' + err.message, true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function handleSyncAccountManualSync() {
+  if (typeof SyncEngine === 'undefined') return;
+  const btn = document.getElementById('btn-sync-account-now');
+  const statusEl = document.getElementById('sync-account-status');
+  if (btn) btn.disabled = true;
+  _setSyncAccountStatusBox(statusEl, 'connecting', '🔄 Rufe neuesten Stand ab und lade lokale Änderungen hoch...');
+
+  try {
+    await SyncEngine.syncAccountNow((state, msg) => {
+      _setSyncAccountStatusBox(statusEl, state, msg);
+    }, { forcePull: true });
+    updateSyncConnectedUI();
+  } catch (err) {
+    _setSyncAccountStatusBox(statusEl, 'error', '❌ ' + err.message);
+    if (typeof announceNVDA === 'function') announceNVDA('Synchronisationsfehler: ' + err.message, true);
+  } finally {
+    setTimeout(() => { if (btn) btn.disabled = false; }, 1000);
+  }
+}
+
+async function triggerLockAccountSyncNow() {
+  if (typeof SyncEngine === 'undefined') return;
+  const btn = document.getElementById('btn-lock-sync-account-now');
+  const statusEl = document.getElementById('lock-sync-account-status-connected');
+  if (btn) btn.disabled = true;
+  if (statusEl) statusEl.textContent = '🔄 Suche neuesten Stand auf allen Sync-Servern...';
+
+  try {
+    await SyncEngine.pullAccountLatest((state, msg) => {
+      if (statusEl) statusEl.textContent = msg;
+    }, { forcePull: true, silent: false });
+    updateSyncConnectedUI();
+  } catch (err) {
+    if (statusEl) statusEl.textContent = '⚠️ ' + err.message;
+  } finally {
+    setTimeout(() => { if (btn) btn.disabled = false; }, 1000);
+  }
+}
+
+async function handleSyncAccountPushMaster() {
+  if (typeof SyncEngine === 'undefined') return;
+  if (!confirm(tMsg('syncAccountMasterConfirm'))) return;
+
+  const btn = document.getElementById('btn-sync-account-push-master');
+  const statusEl = document.getElementById('sync-account-status');
+  if (btn) btn.disabled = true;
+  _setSyncAccountStatusBox(statusEl, 'syncing', '📤 Lade Master-Stand verschlüsselt auf alle Sync-Server hoch...');
+
+  try {
+    await SyncEngine.pushAccountState((state, msg) => {
+      _setSyncAccountStatusBox(statusEl, state, msg);
+    }, { forceOverwrite: true, silent: false });
+    updateSyncConnectedUI();
+  } catch (err) {
+    _setSyncAccountStatusBox(statusEl, 'error', '❌ ' + err.message);
+  } finally {
+    setTimeout(() => { if (btn) btn.disabled = false; }, 1200);
+  }
+}
+
+function handleSyncAccountLogout() {
+  if (typeof SyncEngine === 'undefined') return;
+  if (!confirm(tMsg('syncAccountLogoutConfirm'))) return;
+  SyncEngine.logoutSyncAccount();
+  const statusEl = document.getElementById('sync-account-status');
+  _setSyncAccountStatusBox(statusEl, 'success', '🚪 Vom Sync-Konto abgemeldet. Alle lokalen Finanzdaten bleiben vollständig erhalten.');
+  if (typeof announceNVDA === 'function') {
+    announceNVDA('Vom Sync-Konto abgemeldet. Deine lokalen Finanzdaten bleiben vollständig erhalten.', true);
+  }
+}
+
 async function triggerManualMailboxSync() {
   if (typeof SyncEngine === 'undefined') return;
   const btn = document.getElementById('btn-manual-mailbox-sync');
@@ -16939,6 +17234,18 @@ async function triggerManualMailboxSync() {
       statusEl.textContent = '📬 Prüfe verschlüsseltes Postfach auf Aktualisierungen...';
       statusEl.style.color = '#0284c7';
     }
+    if (typeof SyncEngine.hasSyncAccount === 'function' && SyncEngine.hasSyncAccount()) {
+      await SyncEngine.syncAccountNow((state, msg) => {
+        if (statusEl) {
+          statusEl.textContent = msg;
+          if (state === 'success') statusEl.style.color = '#15803d';
+          else if (state === 'error') statusEl.style.color = '#b91c1c';
+          else statusEl.style.color = '#0284c7';
+        }
+      }, { forcePull: true });
+      return;
+    }
+
     await SyncEngine.checkMailbox((state, msg) => {
       if (statusEl) {
         statusEl.textContent = msg;
@@ -16957,7 +17264,7 @@ async function triggerManualMailboxSync() {
             statusEl.style.color = '#15803d';
           }
         }, false);
-      } catch(e) {}
+      } catch (e) {}
     }, 1200);
   } catch (err) {
     if (statusEl) {
@@ -16971,11 +17278,16 @@ async function triggerManualMailboxSync() {
   }
 }
 
-// Global: Postfach automatisch abfragen, wenn App wieder in den Vordergrund tritt
+// Global: Neuesten Stand automatisch abrufen (Vordergrund, Fokus, Reconnect, Periodisch) & beim Verlassen flushen
 window.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && typeof SyncEngine !== 'undefined' && typeof SyncEngine.checkMailbox === 'function') {
-    if (SyncEngine.isPaired()) {
+  if (typeof SyncEngine === 'undefined') return;
+  if (document.visibilityState === 'visible') {
+    if (SyncEngine.isPaired() && typeof SyncEngine.checkMailbox === 'function') {
       SyncEngine.checkMailbox(null, false).catch(() => {});
+    }
+  } else if (document.visibilityState === 'hidden') {
+    if (typeof SyncEngine.hasSyncAccount === 'function' && SyncEngine.hasSyncAccount() && SyncEngine.getPersistentItem('haushaltsbuch_sync_dirty') === 'true') {
+      SyncEngine.pushAccountState(null, { silent: true }).catch(() => {});
     }
   }
 });
@@ -16987,6 +17299,39 @@ window.addEventListener('focus', () => {
     }
   }
 });
+
+window.addEventListener('online', () => {
+  if (typeof SyncEngine !== 'undefined' && SyncEngine.isPaired()) {
+    if (typeof SyncEngine.hasSyncAccount === 'function' && SyncEngine.hasSyncAccount()) {
+      SyncEngine.syncAccountNow(null, { silent: true }).catch(() => {});
+      SyncEngine.startAccountListener();
+    } else if (typeof SyncEngine.checkMailbox === 'function') {
+      SyncEngine.checkMailbox(null, false).catch(() => {});
+    }
+  }
+});
+
+window.addEventListener('pagehide', () => {
+  if (typeof SyncEngine !== 'undefined' && typeof SyncEngine.hasSyncAccount === 'function' && SyncEngine.hasSyncAccount()) {
+    if (SyncEngine.getPersistentItem('haushaltsbuch_sync_dirty') === 'true') {
+      SyncEngine.pushAccountState(null, { silent: true }).catch(() => {});
+    }
+  }
+});
+
+// Periodischer Hintergrund-Abgleich (alle 60 Sekunden wenn sichtbar & Sync-Konto aktiv)
+if (typeof window !== 'undefined' && typeof document !== 'undefined' && typeof setInterval === 'function') {
+  const _syncAccountPollTimer = setInterval(() => {
+    if (document.visibilityState === 'visible' && typeof SyncEngine !== 'undefined') {
+      if (typeof SyncEngine.hasSyncAccount === 'function' && SyncEngine.hasSyncAccount()) {
+        SyncEngine.pullAccountLatest(null, { silent: true }).catch(() => {});
+      }
+    }
+  }, 60000);
+  if (_syncAccountPollTimer && typeof _syncAccountPollTimer.unref === 'function') {
+    _syncAccountPollTimer.unref();
+  }
+}
 
 
 // =============================================================================

@@ -677,11 +677,68 @@ Beim Ändern einer Buchung kann die Unterkategorie jetzt direkt angepasst werden
 </form>
 <div id="lock-sync-section" class="lock-sync-box" style="margin-top: 16px; background: rgba(33, 150, 243, 0.08); border: 2px solid #2196F3; border-radius: 10px; padding: 14px; text-align: center;">
   <div style="font-size: 16px; font-weight: bold; color: #1976D2; margin-bottom: 4px;">
-    📱 Daten vom Computer übertragen (Smartphone-Sync)
+    🔐 Sync-Konto &amp; Geräte-Sync (Benutzername &amp; Passwort)
   </div>
   <p style="font-size: 13px; color: var(--text-muted, #555); margin: 0 0 12px 0;">
-    Übertrage deine Finanzdaten direkt vom PC auf dieses Smartphone – auch ohne vorherige PIN-Einrichtung!
+    Trage auf allen Geräten denselben Benutzernamen und dasselbe Passwort ein – holt automatisch den neuesten Stand, auch wenn kein anderes Gerät eingeschaltet ist!
   </p>
+
+  <!-- SYNC-KONTO ANGEMELDET (LOCKSCREEN) -->
+  <div id="lock-sync-account-connected" class="sync-account-inner" style="display: none; background: rgba(76, 175, 80, 0.14); border: 2px solid #2E7D32; border-radius: 8px; padding: 12px; text-align: center; margin-bottom: 10px;">
+    <div style="font-size: 16px; font-weight: bold; color: #1B5E20; margin-bottom: 4px;">
+      🟢 Sync-Konto aktiv: <span id="lock-sync-account-user">---</span>
+    </div>
+    <div style="font-size: 13px; color: #2E7D32; margin-bottom: 6px;">
+      Konto-Prüfcode: <strong id="lock-sync-account-fp">----</strong> &bull; Zuletzt abgeglichen: <strong id="lock-sync-account-time">Noch nie</strong>
+    </div>
+    <div id="lock-sync-account-status-connected" role="status" aria-live="polite" style="font-size: 13px; font-weight: bold; color: #1565C0; margin-bottom: 8px; padding: 6px 10px; background: rgba(255,255,255,0.9); border-radius: 4px; border: 1px solid #BBDEFB;">
+      ☁️ Automatischer Abgleich aktiv (kein zweites Gerät nötig)
+    </div>
+    <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+      <button type="button" id="btn-lock-sync-account-now" class="btn btn-primary" onclick="triggerLockAccountSyncNow()" aria-label="Jetzt neuesten Stand aus dem Sync-Konto abrufen" style="flex: 1; min-width: 150px; font-size: 14px; padding: 10px 12px; background-color: #15803d;">
+        🔄 <strong>Neuestes abrufen</strong>
+      </button>
+      <button type="button" class="btn btn-secondary" onclick="handleSyncAccountLogout()" aria-label="Vom Sync-Konto abmelden" style="font-size: 13px; padding: 10px 12px;">
+        🚪 <strong>Abmelden</strong>
+      </button>
+    </div>
+  </div>
+
+  <!-- SYNC-KONTO ANMELDEN (LOCKSCREEN) -->
+  <div id="lock-sync-account-form-box" class="sync-account-inner" style="background: rgba(255,255,255,0.92); border: 2px solid #0284c7; border-radius: 8px; padding: 12px; text-align: left; margin-bottom: 10px;">
+    <form id="lock-sync-account-form" onsubmit="handleLockSyncAccountLogin(event)">
+      <div style="margin-bottom: 8px;">
+        <label for="lock-sync-username" style="font-size: 13px; font-weight: bold; display: block; margin-bottom: 4px;">
+          👤 Benutzername (auf allen Geräten gleich):
+        </label>
+        <input type="text" id="lock-sync-username" autocomplete="username" minlength="3" required
+               placeholder="z. B. laurin.finanzen"
+               aria-label="Sync-Konto Benutzername, mindestens 3 Zeichen, auf allen Geräten identisch eingeben"
+               style="width: 100%; box-sizing: border-box; font-size: 16px; padding: 10px 12px; border: 2px solid #90CAF9; border-radius: 6px; font-weight: bold;" />
+      </div>
+      <div style="margin-bottom: 10px;">
+        <label for="lock-sync-password" style="font-size: 13px; font-weight: bold; display: block; margin-bottom: 4px;">
+          🔑 Passwort (auf allen Geräten gleich):
+        </label>
+        <div class="sync-account-input-row" style="display: flex; gap: 6px; align-items: stretch;">
+          <input type="password" id="lock-sync-password" autocomplete="current-password" minlength="6" required
+                 placeholder="Mindestens 6 Zeichen"
+                 aria-label="Sync-Konto Passwort, mindestens 6 Zeichen, dient zur Ende-zu-Ende-Verschlüsselung"
+                 style="flex: 1; min-width: 120px; font-size: 16px; padding: 10px 12px; border: 2px solid #90CAF9; border-radius: 6px; font-weight: bold;" />
+          <button type="button" class="btn btn-secondary" onclick="toggleSyncPasswordVisibility('lock-sync-password', this)"
+                  aria-label="Passwort anzeigen oder verbergen" aria-pressed="false" style="font-size: 14px; padding: 8px 12px; white-space: nowrap;">
+            👁️ Zeigen
+          </button>
+        </div>
+      </div>
+      <button type="submit" id="btn-lock-sync-account-login" class="btn btn-primary" style="width: 100%; font-size: 15px; padding: 11px 14px; background-color: #0284c7;">
+        🔐 <strong>Anmelden &amp; Neuestes abrufen</strong>
+      </button>
+    </form>
+    <div id="lock-sync-account-status" role="status" aria-live="polite" style="display: none; margin-top: 8px; padding: 8px 10px; border-radius: 6px; font-size: 13px; font-weight: bold;"></div>
+  </div>
+
+  <!-- KLASSISCHE GERÄTE-KOPPLUNG (OPTIONAL / ABWÄRTSKOMPATIBEL) -->
   <div id="lock-sync-connected" style="display: none; background: rgba(76, 175, 80, 0.12); border: 2px solid #2E7D32; border-radius: 8px; padding: 14px; text-align: center; margin-bottom: 8px;">
     <div style="font-size: 17px; font-weight: bold; color: #1B5E20; margin-bottom: 4px;">
       🟢 Verbunden mit Computer (<span id="lock-sync-connected-dev">PC</span>)
@@ -697,60 +754,65 @@ Beim Ändern einer Buchung kann die Unterkategorie jetzt direkt angepasst werden
     </button>
   </div>
 
-  <div id="lock-sync-unconnected">
-    <div style="display: flex; flex-direction: column; gap: 12px; margin-bottom: 12px;">
-      <!-- GERÄTENAME -->
-      <div style="background: #fff; border: 2px solid #90CAF9; border-radius: 8px; padding: 10px 12px; text-align: left;">
-        <label for="lock-sync-device-name" style="font-size: 12px; color: #555; font-weight: bold; display: block; margin-bottom: 4px;">
-          1. GERÄTENAME (am PC eingeben):
-        </label>
-        <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
-          <input type="text" id="lock-sync-device-name" readonly value="---"
-                 aria-label="Gerätename. Mit TalkBack Zeichen für Zeichen durchwischen zum Buchstabieren oder den Buchstabier-Button drücken."
-                 style="font-size: 20px; font-weight: bold; color: #0D47A1; letter-spacing: 2px; font-family: monospace; flex: 1; min-width: 140px; padding: 6px 10px; border: 1px solid #BBDEFB; border-radius: 4px; background: #E3F2FD; cursor: pointer;"
-                 onclick="this.select()" />
-            <button type="button" class="btn btn-secondary" onclick="promptChangeDeviceName()"
-                    aria-label="Gerätename anpassen oder ändern" style="font-size: 14px; padding: 8px 14px;">
-              ✏️ <strong>Ändern</strong>
+  <details id="lock-sync-legacy-details" style="text-align: left; margin-top: 6px;">
+    <summary tabindex="0" style="cursor: pointer; font-size: 13px; font-weight: bold; color: #1976D2; padding: 6px 4px;">
+      📱 Alternative: Direktkopplung mit Gerätename &amp; Code anzeigen
+    </summary>
+    <div id="lock-sync-unconnected" style="margin-top: 8px;">
+      <div style="display: flex; flex-direction: column; gap: 12px; margin-bottom: 12px;">
+        <!-- GERÄTENAME -->
+        <div style="background: #fff; border: 2px solid #90CAF9; border-radius: 8px; padding: 10px 12px; text-align: left;">
+          <label for="lock-sync-device-name" style="font-size: 12px; color: #555; font-weight: bold; display: block; margin-bottom: 4px;">
+            1. GERÄTENAME (am PC eingeben):
+          </label>
+          <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+            <input type="text" id="lock-sync-device-name" readonly value="---"
+                   aria-label="Gerätename. Mit TalkBack Zeichen für Zeichen durchwischen zum Buchstabieren oder den Buchstabier-Button drücken."
+                   style="font-size: 20px; font-weight: bold; color: #0D47A1; letter-spacing: 2px; font-family: monospace; flex: 1; min-width: 140px; padding: 6px 10px; border: 1px solid #BBDEFB; border-radius: 4px; background: #E3F2FD; cursor: pointer;"
+                   onclick="this.select()" />
+              <button type="button" class="btn btn-secondary" onclick="promptChangeDeviceName()"
+                      aria-label="Gerätename anpassen oder ändern" style="font-size: 14px; padding: 8px 14px;">
+                ✏️ <strong>Ändern</strong>
+              </button>
+            <button type="button" class="btn btn-secondary" onclick="spellOutText(document.getElementById('lock-sync-device-name').value, 'Gerätename')"
+                    aria-label="Gerätename Buchstabe für Buchstabe vorlesen" style="font-size: 13px; padding: 6px 10px; white-space: nowrap;">
+              🔊 <strong>Buchstabieren</strong>
             </button>
-          <button type="button" class="btn btn-secondary" onclick="spellOutText(document.getElementById('lock-sync-device-name').value, 'Gerätename')"
-                  aria-label="Gerätename Buchstabe für Buchstabe vorlesen" style="font-size: 13px; padding: 6px 10px; white-space: nowrap;">
-            🔊 <strong>Buchstabieren</strong>
-          </button>
-          <button type="button" class="btn btn-secondary" onclick="copyToClipboard(document.getElementById('lock-sync-device-name').value, 'Gerätename')"
-                  aria-label="Gerätename kopieren" style="font-size: 13px; padding: 6px 10px; white-space: nowrap;">
-            📋 <strong>Kopieren</strong>
-          </button>
+            <button type="button" class="btn btn-secondary" onclick="copyToClipboard(document.getElementById('lock-sync-device-name').value, 'Gerätename')"
+                    aria-label="Gerätename kopieren" style="font-size: 13px; padding: 6px 10px; white-space: nowrap;">
+              📋 <strong>Kopieren</strong>
+            </button>
+          </div>
+        </div>
+        <!-- KOPPLUNGSCODE -->
+        <div style="background: #fff; border: 2px solid #A5D6A7; border-radius: 8px; padding: 10px 12px; text-align: left;">
+          <label for="lock-sync-code" style="font-size: 12px; color: #555; font-weight: bold; display: block; margin-bottom: 4px;">
+            2. KOPPLUNGSCODE (am PC eingeben):
+          </label>
+          <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+            <input type="text" id="lock-sync-code" readonly value="--- ---"
+                   aria-label="Kopplungscode. Mit TalkBack Zeichen für Zeichen durchwischen zum Buchstabieren oder den Buchstabier-Button drücken."
+                   style="font-size: 22px; font-weight: bold; color: #1B5E20; letter-spacing: 3px; font-family: monospace; flex: 1; min-width: 140px; padding: 6px 10px; border: 1px solid #C8E6C9; border-radius: 4px; background: #E8F5E9; cursor: pointer;"
+                   onclick="this.select()" />
+            <button type="button" class="btn btn-secondary" onclick="spellOutText(document.getElementById('lock-sync-code').value, 'Kopplungscode')"
+                    aria-label="Kopplungscode Ziffer für Ziffer vorlesen" style="font-size: 13px; padding: 6px 10px; white-space: nowrap;">
+              🔊 <strong>Buchstabieren</strong>
+            </button>
+            <button type="button" class="btn btn-secondary" onclick="copyToClipboard(document.getElementById('lock-sync-code').value, 'Kopplungscode')"
+                    aria-label="Kopplungscode kopieren" style="font-size: 13px; padding: 6px 10px; white-space: nowrap;">
+              📋 <strong>Kopieren</strong>
+            </button>
+          </div>
         </div>
       </div>
-      <!-- KOPPLUNGSCODE -->
-      <div style="background: #fff; border: 2px solid #A5D6A7; border-radius: 8px; padding: 10px 12px; text-align: left;">
-        <label for="lock-sync-code" style="font-size: 12px; color: #555; font-weight: bold; display: block; margin-bottom: 4px;">
-          2. KOPPLUNGSCODE (am PC eingeben):
-        </label>
-        <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
-          <input type="text" id="lock-sync-code" readonly value="--- ---"
-                 aria-label="Kopplungscode. Mit TalkBack Zeichen für Zeichen durchwischen zum Buchstabieren oder den Buchstabier-Button drücken."
-                 style="font-size: 22px; font-weight: bold; color: #1B5E20; letter-spacing: 3px; font-family: monospace; flex: 1; min-width: 140px; padding: 6px 10px; border: 1px solid #C8E6C9; border-radius: 4px; background: #E8F5E9; cursor: pointer;"
-                 onclick="this.select()" />
-          <button type="button" class="btn btn-secondary" onclick="spellOutText(document.getElementById('lock-sync-code').value, 'Kopplungscode')"
-                  aria-label="Kopplungscode Ziffer für Ziffer vorlesen" style="font-size: 13px; padding: 6px 10px; white-space: nowrap;">
-            🔊 <strong>Buchstabieren</strong>
-          </button>
-          <button type="button" class="btn btn-secondary" onclick="copyToClipboard(document.getElementById('lock-sync-code').value, 'Kopplungscode')"
-                  aria-label="Kopplungscode kopieren" style="font-size: 13px; padding: 6px 10px; white-space: nowrap;">
-            📋 <strong>Kopieren</strong>
-          </button>
-        </div>
+      <div id="lock-sync-status" aria-live="polite" style="font-size: 13px; font-weight: bold; color: #1565C0; margin-bottom: 8px; padding: 8px 12px; background: rgba(255,255,255,0.9); border-radius: 4px; border: 1px solid #BBDEFB;">
+        🟢 Warte auf Signal vom Computer...
       </div>
+      <button type="button" class="btn btn-secondary" onclick="generateNewSyncCode()" style="font-size: 13px; padding: 8px 14px; width: 100%;">
+        🔄 <strong>Neuen Kopplungscode erzeugen</strong>
+      </button>
     </div>
-    <div id="lock-sync-status" aria-live="polite" style="font-size: 13px; font-weight: bold; color: #1565C0; margin-bottom: 8px; padding: 8px 12px; background: rgba(255,255,255,0.9); border-radius: 4px; border: 1px solid #BBDEFB;">
-      🟢 Warte auf Signal vom Computer...
-    </div>
-    <button type="button" class="btn btn-secondary" onclick="generateNewSyncCode()" style="font-size: 13px; padding: 8px 14px; width: 100%;">
-      🔄 <strong>Neuen Kopplungscode erzeugen</strong>
-    </button>
-  </div>
+  </details>
 </div>
 
 <div class="lock-restore-action" style="margin-top: 14px; text-align: center; display: flex; flex-direction: column; gap: 8px;">
@@ -5126,16 +5188,115 @@ Beim Ändern einer Buchung kann die Unterkategorie jetzt direkt angepasst werden
       </div>
       <div style="display: flex; gap: 8px; align-items: center;">
         <button type="button" class="btn btn-secondary" onclick="promptChangeDeviceName()" aria-label="Namen dieses PCs ändern" style="font-size: 14px; padding: 8px 14px;">
-          ✏️ <strong>PC-Namen ändern</strong>
+          ✏️ <strong>Gerätenamen ändern</strong>
         </button>
       </div>
     </div>
 
+    <!-- ===================================================================
+         NEU: SYNC-KONTO (BENUTZERNAME & PASSWORT — EMPFOHLEN)
+         =================================================================== -->
+    <div id="sync-account-card" class="section-card sync-account-card" style="margin-bottom: 20px; border: 3px solid #1d4ed8; background: #eff6ff; border-radius: 12px; padding: 20px;">
+      <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 10px;">
+        <h3 id="sync-account-heading" style="margin: 0; font-size: 20px; color: #1e3a8a; display: flex; align-items: center; gap: 8px;">
+          🔐 <strong>Sync-Konto (Benutzername &amp; Passwort – Empfohlen)</strong>
+        </h3>
+        <span id="sync-account-badge" style="font-size: 13px; font-weight: bold; padding: 5px 12px; border-radius: 9999px; background: #e2e8f0; color: #334155; border: 1px solid #94a3b8;">
+          ⚪ Nicht angemeldet
+        </span>
+      </div>
+
+      <p id="sync-account-desc" style="margin: 0 0 16px 0; font-size: 15px; color: #1e3a8a; line-height: 1.5;">
+        <strong>Einfacher verbinden ohne Codes &amp; ohne eingeschaltetes Zweitgerät:</strong> Gib auf allen deinen Geräten (PC, Laptop, Handy) einfach denselben <strong>Benutzernamen</strong> und dasselbe <strong>Passwort</strong> ein. Deine Daten werden lokal mit <strong>AES-256</strong> verschlüsselt auf mehreren Servern hinterlegt – jedes Gerät holt sich automatisch das Neueste!
+      </p>
+
+      <!-- ANGEMELDET-ANSICHT -->
+      <div id="sync-account-logged-in" class="sync-account-inner" style="display: none; background: #ffffff; border: 2px solid #22c55e; border-radius: 10px; padding: 16px; margin-bottom: 12px;">
+        <div style="display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px;">
+          <div style="font-size: 17px; font-weight: bold; color: #14532d;">
+            👤 Angemeldet als: <span id="sync-account-display-user">---</span>
+          </div>
+          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 14px; color: #334155;">
+            <span>🔑 Konto-Prüfcode (muss auf allen Geräten gleich sein): <code id="sync-account-fingerprint" style="font-size: 16px; font-weight: bold; padding: 2px 8px; background: #dcfce7; color: #14532d; border-radius: 4px; letter-spacing: 1px;">----</code></span>
+            <button type="button" class="btn btn-secondary" onclick="spellOutText(document.getElementById('sync-account-fingerprint').textContent, 'Konto-Prüfcode')" aria-label="Konto-Prüfcode Zeichen für Zeichen vorlesen" style="font-size: 13px; padding: 4px 10px;">
+              🔊 Buchstabieren
+            </button>
+          </div>
+          <div style="font-size: 14px; color: #334155;">
+            🕒 Letzter Abgleich: <strong id="sync-account-last-sync">Noch nie</strong>
+          </div>
+          <div style="font-size: 14px; color: #334155;">
+            ☁️ Sync-Server: <strong id="sync-account-server-status">Bereit (automatischer Abgleich aktiv)</strong>
+          </div>
+        </div>
+
+        <!-- Erkannte Geräte im selben Sync-Konto -->
+        <div style="margin-bottom: 14px;">
+          <div style="font-size: 14px; font-weight: bold; color: #1e293b; margin-bottom: 6px;">
+            📱 Weitere Geräte in diesem Sync-Konto:
+          </div>
+          <div id="sync-account-devices-list" role="region" aria-label="Automatisch erkannte Geräte in diesem Sync-Konto" style="display: flex; flex-direction: column; gap: 6px;">
+            <div style="font-size: 14px; color: #64748b;">Sobald du dich mit denselben Zugangsdaten auf einem weiteren Gerät anmeldest, erscheint es hier automatisch.</div>
+          </div>
+        </div>
+
+        <div style="display: flex; flex-direction: column; gap: 10px;">
+          <button type="button" id="btn-sync-account-now" class="btn btn-primary" onclick="handleSyncAccountManualSync()" aria-label="Jetzt neuesten Stand aus dem Sync-Konto abrufen und lokale Änderungen hochladen" style="width: 100%; font-size: 17px; padding: 14px 18px; background-color: #15803d;">
+            🔄 <strong>Jetzt Neuestes abrufen &amp; synchronisieren</strong>
+          </button>
+          <button type="button" id="btn-sync-account-push-master" class="btn btn-secondary" onclick="handleSyncAccountPushMaster()" aria-label="Aktuellen Stand dieses Geräts als Master ins Sync-Konto hochladen, alle anderen Geräte übernehmen 1 zu 1" style="width: 100%; font-size: 15px; padding: 11px 16px; color: #b45309; border-color: #f59e0b; background: rgba(245, 158, 11, 0.1);">
+            📤 <strong>Stand dieses Geräts als Master hochladen (alle Geräte übernehmen 1:1)</strong>
+          </button>
+          <button type="button" id="btn-sync-account-logout" class="btn btn-danger" onclick="handleSyncAccountLogout()" aria-label="Vom Sync-Konto abmelden. Lokale Finanzdaten bleiben vollständig erhalten." style="width: 100%; font-size: 14px; padding: 10px 16px;">
+            🚪 <strong>Sync-Konto abmelden (lokale Daten bleiben erhalten)</strong>
+          </button>
+        </div>
+      </div>
+
+      <!-- ANMELDEN-FORMULAR -->
+      <div id="sync-account-logged-out" class="sync-account-inner" style="background: #ffffff; border: 1px solid #bfdbfe; border-radius: 10px; padding: 16px;">
+        <form id="sync-account-form" onsubmit="handleSyncAccountLogin(event)" class="accessible-form">
+          <div class="form-group">
+            <label for="sync-account-username" class="field-label"><strong>1. Benutzername (mind. 3 Zeichen – auf allen Geräten identisch eingeben):</strong><span class="required-star">*</span></label>
+            <input type="text" id="sync-account-username" class="large-input" autocomplete="username" minlength="3" required placeholder="z. B. laurin.finanzen" style="font-weight: bold; font-size: 18px;">
+          </div>
+
+          <div class="form-group">
+            <label for="sync-account-password" class="field-label"><strong>2. Passwort (mind. 6 Zeichen – verschlüsselt deine Daten Ende-zu-Ende):</strong><span class="required-star">*</span></label>
+            <div class="sync-account-input-row" style="display: flex; gap: 8px; align-items: stretch; flex-wrap: wrap;">
+              <input type="password" id="sync-account-password" class="large-input" autocomplete="current-password" minlength="6" required placeholder="Sicheres Passwort eingeben" style="flex: 1; min-width: 180px; font-weight: bold; font-size: 18px;">
+              <button type="button" id="btn-toggle-sync-password" class="btn btn-secondary" onclick="toggleSyncPasswordVisibility('sync-account-password', this)" aria-label="Sync-Konto Passwort anzeigen oder verbergen" aria-pressed="false" style="font-size: 15px; padding: 10px 16px; white-space: nowrap;">
+                👁️ Passwort zeigen
+              </button>
+            </div>
+          </div>
+
+          <details style="margin: 10px 0 14px 0;">
+            <summary tabindex="0" style="cursor: pointer; font-size: 14px; font-weight: bold; color: #1e40af; padding: 4px 0;">
+              ⚙️ Erweiterte Server-Option (optional: eigener HTTPS/WebDAV-Server)
+            </summary>
+            <div class="form-group" style="margin-top: 8px;">
+              <label for="sync-account-custom-url" class="field-label" style="font-size: 14px;">Eigene Server-Basis-URL (leer lassen für automatische kostenlose Multi-Server-Cloud):</label>
+              <input type="url" id="sync-account-custom-url" class="large-input" placeholder="Leer lassen (Standard: Automatisch)" style="font-size: 15px;">
+            </div>
+          </details>
+
+          <div class="form-actions" style="margin-top: 12px;">
+            <button type="submit" id="btn-sync-account-login" class="btn btn-primary" style="width: 100%; font-size: 18px; padding: 14px 20px; background-color: #1d4ed8;">
+              🔐 <strong>Mit Sync-Konto verbinden &amp; Neuestes abrufen (Enter)</strong>
+            </button>
+          </div>
+        </form>
+      </div>
+
+      <div id="sync-account-status" role="status" aria-live="polite" style="display: none; margin-top: 12px; padding: 12px 16px; border-radius: 8px; font-size: 15px; font-weight: bold; background: #ffffff; border: 1px solid #bfdbfe;"></div>
+    </div>
+
     <!-- Hinweis wenn noch kein Gerät gekoppelt ist -->
     <div id="sync-no-paired-placeholder" class="section-card" style="display: none; text-align: center; padding: 24px; border: 2px dashed #cbd5e1; border-radius: 10px; margin-bottom: 20px;">
-      <h3 style="margin: 0 0 10px 0; color: #334155;">⚪ Noch kein Gerät gekoppelt</h3>
+      <h3 style="margin: 0 0 10px 0; color: #334155;">⚪ Noch keine klassische Geräte-Kopplung aktiv</h3>
       <p style="margin: 0 0 18px 0; font-size: 15px; color: #475569;">
-        Du hast aktuell noch kein Smartphone, Laptop oder PC gekoppelt. Wechsle auf <strong>„2. Gerät koppeln“</strong>, um ein Gerät einzutragen, oder auf <strong>„3. Kopplungsdaten“</strong>, um den Code dieses Geräts abzulesen.
+        Tipp: Nutze oben einfach das <strong>Sync-Konto mit Benutzername &amp; Passwort</strong>! Alternativ kannst du unter <strong>„2. Gerät koppeln“</strong> auch klassisch per Code koppeln.
       </p>
       <div style="display: flex; gap: 10px; justify-content: center; flex-wrap: wrap;">
         <button type="button" class="btn btn-primary" onclick="setSyncMode('connect')" style="font-size: 16px; padding: 12px 20px;">

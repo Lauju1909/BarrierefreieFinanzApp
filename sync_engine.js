@@ -1,13 +1,12 @@
 /**
- * HOCHSICHERE ENDE-ZU-ENDE VERSCHLÜSSELTE SYNCHRONISATION (E2EE)
+ * HOCHSICHERE ENDE-ZU-ENDE VERSCHLÜSSELTE SYNCHRONISATION (E2EE v3)
  * Barrierefreie FinanzApp (Desktop <-> Android)
- * Standard: AES-256-GCM, PBKDF2-HMAC-SHA256 (100.000 Runden), Zero-Knowledge
- * Transport: Hochperformantes MQTT über WebSockets (WSS) mit Ausfallsicherung
- * Broker: wss://broker.emqx.io:8084/mqtt (Fallback: wss://test.mosquitto.org:8081)
+ * Standard: AES-256-GCM, PBKDF2-HMAC-SHA256 (150.000 Runden Konto / 100.000 Paket), Zero-Knowledge
+ * Sync-Konto (Benutzername + Passwort) & Multi-Broker-Quorum (QoS 1 Retained + Self-Healing + Chunking)
  */
 
 // =============================================================================
-// MINIMALER PURE-JS MQTT 3.1.1 ÜBER WEBSOCKETS (KEINE EXTERNEN ABHÄNGIGKEITEN)
+// ROBUSTER PURE-JS MQTT 3.1.1 CLIENT ÜBER WEBSOCKETS (STREAMING + QOS 1 + SUBACK)
 // =============================================================================
 // Globale sichere Escaping-Hilfsfunktionen bereitstellen
 if (typeof escapeHTML === "undefined") {
@@ -32,25 +31,205 @@ class MiniMqttClient {
   constructor(brokerUrls) {
     this.brokerUrls = Array.isArray(brokerUrls) ? brokerUrls : [brokerUrls];
     this.currentBrokerIndex = 0;
+    this.connectedUrl = null;
     this.ws = null;
     this.connected = false;
     this.msgId = 1;
     this.subscriptions = new Map();
+    this.pendingPubacks = new Map();
+    this.pendingSubacks = new Map();
     this.pingTimer = null;
     this.clientId = 'client_' + Math.random().toString(36).substring(2, 9);
     this.shouldReconnect = false;
     this.reconnectTimer = null;
+    this._rxBuffer = new Uint8Array(0);
+    this._textEncoder = new TextEncoder();
+    this._textDecoder = new TextDecoder();
   }
 
-  async connect(clientId) {
+  _nextPacketId() {
+    this.msgId = (this.msgId % 65535) + 1;
+    return this.msgId;
+  }
+
+  _encodeRemainingLength(length) {
+    const out = [];
+    let x = length;
+    do {
+      let encodedByte = x % 128;
+      x = Math.floor(x / 128);
+      if (x > 0) encodedByte |= 0x80;
+      out.push(encodedByte);
+    } while (x > 0);
+    return out;
+  }
+
+  _buildPacket(firstByte, ...chunks) {
+    let remainingLength = 0;
+    for (let i = 0; i < chunks.length; i++) {
+      remainingLength += chunks[i].length;
+    }
+    const lenBytes = this._encodeRemainingLength(remainingLength);
+    const totalLength = 1 + lenBytes.length + remainingLength;
+    const packet = new Uint8Array(totalLength);
+    packet[0] = firstByte;
+    for (let i = 0; i < lenBytes.length; i++) {
+      packet[1 + i] = lenBytes[i];
+    }
+    let offset = 1 + lenBytes.length;
+    for (let i = 0; i < chunks.length; i++) {
+      packet.set(chunks[i], offset);
+      offset += chunks[i].length;
+    }
+    return packet;
+  }
+
+  _appendRxBytes(chunk) {
+    if (!chunk || chunk.length === 0) return;
+    if (this._rxBuffer.length === 0) {
+      this._rxBuffer = chunk;
+      return;
+    }
+    const combined = new Uint8Array(this._rxBuffer.length + chunk.length);
+    combined.set(this._rxBuffer, 0);
+    combined.set(chunk, this._rxBuffer.length);
+    this._rxBuffer = combined;
+  }
+
+  _drainRxBuffer(onConnack) {
+    while (this._rxBuffer.length >= 2) {
+      const buf = this._rxBuffer;
+      const firstByte = buf[0];
+      const packetType = firstByte >> 4;
+
+      // Variable-Length Remaining Length dekodieren (max. 4 Bytes nach MQTT 3.1.1)
+      let offset = 1;
+      let multiplier = 1;
+      let remainingLen = 0;
+      let completeHeader = false;
+      let malformed = false;
+
+      while (offset < buf.length && offset <= 4) {
+        const byte = buf[offset++];
+        remainingLen += (byte & 0x7f) * multiplier;
+        if ((byte & 0x80) === 0) {
+          completeHeader = true;
+          break;
+        }
+        multiplier *= 128;
+        if (multiplier > 128 * 128 * 128) {
+          malformed = true;
+          break;
+        }
+      }
+
+      if (malformed) {
+        this._rxBuffer = new Uint8Array(0);
+        return;
+      }
+      if (!completeHeader) {
+        return; // Warte auf weitere Bytes des Headers
+      }
+
+      const packetEnd = offset + remainingLen;
+      if (buf.length < packetEnd) {
+        return; // Vollständiges Paket noch nicht im Puffer
+      }
+
+      const body = buf.subarray(offset, packetEnd);
+      this._rxBuffer = (packetEnd < buf.length) ? buf.slice(packetEnd) : new Uint8Array(0);
+
+      // 2 = CONNACK
+      if (packetType === 2) {
+        const returnCode = body.length >= 2 ? body[1] : 255;
+        if (onConnack) onConnack(returnCode);
+      }
+
+      // 3 = PUBLISH
+      else if (packetType === 3) {
+        const qos = (firstByte >> 1) & 0x03;
+        const retain = (firstByte & 0x01) === 1;
+        if (body.length < 2) continue;
+
+        let p = 0;
+        const topicLen = (body[p] << 8) | body[p + 1];
+        p += 2;
+        if (p + topicLen > body.length) continue;
+
+        const topic = this._textDecoder.decode(body.subarray(p, p + topicLen));
+        p += topicLen;
+
+        let packetId = null;
+        if (qos > 0) {
+          if (p + 2 > body.length) continue;
+          packetId = (body[p] << 8) | body[p + 1];
+          p += 2;
+          if (qos === 1 && this.ws && this.ws.readyState === WebSocket.OPEN) {
+            try {
+              this.ws.send(new Uint8Array([0x40, 0x02, (packetId >> 8) & 0xff, packetId & 0xff]));
+            } catch (e) {}
+          }
+        }
+
+        const payload = this._textDecoder.decode(body.subarray(p));
+        for (const [subPattern, callback] of this.subscriptions.entries()) {
+          if (this._matchesTopic(subPattern, topic)) {
+            try {
+              callback(topic, payload, { retain, qos });
+            } catch (e) {
+              console.warn('[MiniMqttClient] Sub callback error:', e);
+            }
+          }
+        }
+      }
+
+      // 4 = PUBACK
+      else if (packetType === 4 && body.length >= 2) {
+        const packetId = (body[0] << 8) | body[1];
+        const pending = this.pendingPubacks.get(packetId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingPubacks.delete(packetId);
+          pending.resolve(true);
+        }
+      }
+
+      // 9 = SUBACK
+      else if (packetType === 9 && body.length >= 2) {
+        const packetId = (body[0] << 8) | body[1];
+        const pending = this.pendingSubacks.get(packetId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingSubacks.delete(packetId);
+          pending.resolve(true);
+        }
+      }
+    }
+  }
+
+  _rejectPendingAcks(reason) {
+    for (const [pid, pending] of this.pendingPubacks.entries()) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error(reason));
+    }
+    this.pendingPubacks.clear();
+    for (const [pid, pending] of this.pendingSubacks.entries()) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error(reason));
+    }
+    this.pendingSubacks.clear();
+  }
+
+  async connect(clientId, timeoutMs = 4500) {
     if (clientId) this.clientId = clientId;
     this.shouldReconnect = true;
 
     for (let attempt = 0; attempt < this.brokerUrls.length; attempt++) {
       const url = this.brokerUrls[this.currentBrokerIndex];
       try {
-        await this._connectSingle(url);
-        return; // Erfolgreich verbunden!
+        await this._connectSingle(url, timeoutMs);
+        this.connectedUrl = url;
+        return url; // Erfolgreich verbunden!
       } catch (err) {
         console.warn(`[SyncEngine/Mqtt] Verbindung zu ${url} fehlgeschlagen:`, err.message);
         this.currentBrokerIndex = (this.currentBrokerIndex + 1) % this.brokerUrls.length;
@@ -59,12 +238,25 @@ class MiniMqttClient {
     throw new Error('Keiner der Synchronisations-Server konnte erreicht werden.');
   }
 
-  _connectSingle(url) {
+  async connectDirect(url, clientId, timeoutMs = 4500) {
+    if (clientId) this.clientId = clientId;
+    this.shouldReconnect = false;
+    await this._connectSingle(url, timeoutMs);
+    this.connectedUrl = url;
+    return url;
+  }
+
+  _connectSingle(url, timeoutMs = 4500) {
     return new Promise((resolve, reject) => {
+      let settled = false;
+      const safeResolve = () => { if (!settled) { settled = true; resolve(); } };
+      const safeReject = (err) => { if (!settled) { settled = true; reject(err); } };
+
       try {
         if (this.ws) {
-          try { this.ws.close(); } catch(e) {}
+          try { this.ws.close(); } catch (e) {}
         }
+        this._rxBuffer = new Uint8Array(0);
 
         const ws = new WebSocket(url, ['mqtt']);
         ws.binaryType = 'arraybuffer';
@@ -72,97 +264,54 @@ class MiniMqttClient {
 
         const connTimer = setTimeout(() => {
           if (!this.connected) {
-            try { ws.close(); } catch(e) {}
-            reject(new Error('Timeout bei Broker-Verbindung'));
+            try { ws.close(); } catch (e) {}
+            safeReject(new Error('Timeout bei Broker-Verbindung'));
           }
-        }, 5000);
+        }, timeoutMs);
 
         ws.onopen = () => {
-          // MQTT CONNECT Packet senden (QoS 0, Clean Session)
-          const cidBytes = new TextEncoder().encode(this.clientId);
-          const protoName = [0x00, 0x04, 0x4d, 0x51, 0x54, 0x54, 0x04, 0x02, 0x00, 0x3c]; // "MQTT", Lv4, Clean, Keepalive 60s
-          const payload = [
-            (cidBytes.length >> 8) & 0xff,
-            cidBytes.length & 0xff,
-            ...cidBytes
-          ];
-          const remainingLength = protoName.length + payload.length;
-          const packet = new Uint8Array([0x10, remainingLength, ...protoName, ...payload]);
+          // MQTT 3.1.1 CONNECT Packet senden (Clean Session, Keepalive 60s)
+          const cidBytes = this._textEncoder.encode(this.clientId);
+          const varHeader = new Uint8Array([0x00, 0x04, 0x4d, 0x51, 0x54, 0x54, 0x04, 0x02, 0x00, 0x3c]);
+          const cidLen = new Uint8Array([(cidBytes.length >> 8) & 0xff, cidBytes.length & 0xff]);
+          const packet = this._buildPacket(0x10, varHeader, cidLen, cidBytes);
           ws.send(packet);
         };
 
         ws.onmessage = (event) => {
-          const data = new Uint8Array(event.data);
-          const packetType = data[0] >> 4;
-
-          // 2 = CONNACK
-          if (packetType === 2) {
+          const data = event.data instanceof ArrayBuffer
+            ? new Uint8Array(event.data)
+            : (event.data instanceof Uint8Array ? event.data : new Uint8Array(0));
+          this._appendRxBytes(data);
+          this._drainRxBuffer((returnCode) => {
             clearTimeout(connTimer);
-            if (data[3] === 0) {
+            if (returnCode === 0) {
               this.connected = true;
               this._startPing();
               // Alle bestehenden Subscriptions erneut abonnieren (z. B. nach Reconnect)
-              for (const [topic, cb] of this.subscriptions.entries()) {
-                this._sendSubscribePacket(topic);
+              for (const [topic] of this.subscriptions.entries()) {
+                this._sendSubscribePacket(topic, 1);
               }
-              resolve();
+              safeResolve();
             } else {
-              reject(new Error('MQTT Verbindung abgelehnt mit Code: ' + data[3]));
+              safeReject(new Error('MQTT Verbindung abgelehnt mit Code: ' + returnCode));
             }
-          }
-
-          // 3 = PUBLISH
-          if (packetType === 3) {
-            const qos = (data[0] >> 1) & 0x03;
-            let offset = 1;
-            let multiplier = 1;
-            let remainingLen = 0;
-            let byte;
-            do {
-              byte = data[offset++];
-              remainingLen += (byte & 0x7f) * multiplier;
-              multiplier *= 128;
-            } while ((byte & 0x80) !== 0);
-
-            const topicLen = (data[offset] << 8) | data[offset + 1];
-            offset += 2;
-            const topic = new TextDecoder().decode(data.slice(offset, offset + topicLen));
-            offset += topicLen;
-            if (qos > 0) {
-              offset += 2; // MQTT 3.1.1: 2-byte Packet Identifier überspringen
-            }
-            const payload = new TextDecoder().decode(data.slice(offset));
-
-            if (qos === 1 && offset >= 2) {
-              try {
-                const pidMsb = data[offset - 2];
-                const pidLsb = data[offset - 1];
-                this.ws.send(new Uint8Array([0x40, 0x02, pidMsb, pidLsb]));
-              } catch(e) {}
-            }
-
-            for (const [subPattern, callback] of this.subscriptions.entries()) {
-              if (this._matchesTopic(subPattern, topic)) {
-                try {
-                  callback(topic, payload);
-                } catch (e) {
-                  console.warn('[MiniMqttClient] Sub callback error:', e);
-                }
-              }
-            }
-          }
+          });
         };
 
-        ws.onerror = (e) => {
+        ws.onerror = () => {
           clearTimeout(connTimer);
           if (!this.connected) {
-            reject(new Error('WebSocket Netzwerkfehler'));
+            safeReject(new Error('WebSocket Netzwerkfehler'));
           }
         };
 
         ws.onclose = () => {
+          clearTimeout(connTimer);
           this.connected = false;
           clearInterval(this.pingTimer);
+          this._rejectPendingAcks('Verbindung zum Sync-Server getrennt');
+          safeReject(new Error('Verbindung geschlossen'));
 
           if (this.shouldReconnect) {
             clearTimeout(this.reconnectTimer);
@@ -174,7 +323,7 @@ class MiniMqttClient {
           }
         };
       } catch (err) {
-        reject(err);
+        safeReject(err);
       }
     });
   }
@@ -183,30 +332,43 @@ class MiniMqttClient {
     clearInterval(this.pingTimer);
     this.pingTimer = setInterval(() => {
       if (this.connected && this.ws && this.ws.readyState === WebSocket.OPEN) {
-        this.ws.send(new Uint8Array([0xc0, 0x00])); // PINGREQ
+        try {
+          this.ws.send(new Uint8Array([0xc0, 0x00])); // PINGREQ
+        } catch (e) {}
       }
     }, 25000);
   }
 
-  _sendSubscribePacket(topic) {
-    if (!this.connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-    const topicBytes = new TextEncoder().encode(topic);
-    const packetId = this.msgId++;
-    const varHeader = [(packetId >> 8) & 0xff, packetId & 0xff];
-    const payload = [
-      (topicBytes.length >> 8) & 0xff,
-      topicBytes.length & 0xff,
-      ...topicBytes,
-      0x00 // QoS 0
-    ];
-    const remainingLength = varHeader.length + payload.length;
-    const packet = new Uint8Array([0x82, remainingLength, ...varHeader, ...payload]);
+  _sendSubscribePacket(topic, qos = 1) {
+    if (!this.connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) return null;
+    const topicBytes = this._textEncoder.encode(topic);
+    const packetId = this._nextPacketId();
+    const varHeader = new Uint8Array([(packetId >> 8) & 0xff, packetId & 0xff]);
+    const topicLen = new Uint8Array([(topicBytes.length >> 8) & 0xff, topicBytes.length & 0xff]);
+    const qosByte = new Uint8Array([qos & 0x03]);
+    const packet = this._buildPacket(0x82, varHeader, topicLen, topicBytes, qosByte);
     this.ws.send(packet);
+    return packetId;
   }
 
   subscribe(topic, callback) {
     this.subscriptions.set(topic, callback);
-    this._sendSubscribePacket(topic);
+    this._sendSubscribePacket(topic, 1);
+  }
+
+  subscribeAsync(topic, callback, timeoutMs = 4000) {
+    this.subscriptions.set(topic, callback);
+    if (!this.connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new Error('Nicht mit dem Synchronisations-Server verbunden.'));
+    }
+    const packetId = this._sendSubscribePacket(topic, 1);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingSubacks.delete(packetId);
+        resolve(false); // Broker antwortete spät, Subscription kann trotzdem aktiv sein
+      }, timeoutMs);
+      this.pendingSubacks.set(packetId, { resolve, reject, timer });
+    });
   }
 
   _matchesTopic(pattern, topic) {
@@ -231,16 +393,11 @@ class MiniMqttClient {
   unsubscribe(topic) {
     this.subscriptions.delete(topic);
     if (!this.connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-    const topicBytes = new TextEncoder().encode(topic);
-    const packetId = this.msgId++;
-    const varHeader = [(packetId >> 8) & 0xff, packetId & 0xff];
-    const payload = [
-      (topicBytes.length >> 8) & 0xff,
-      topicBytes.length & 0xff,
-      ...topicBytes
-    ];
-    const remainingLength = varHeader.length + payload.length;
-    const packet = new Uint8Array([0xa2, remainingLength, ...varHeader, ...payload]);
+    const topicBytes = this._textEncoder.encode(topic);
+    const packetId = this._nextPacketId();
+    const varHeader = new Uint8Array([(packetId >> 8) & 0xff, packetId & 0xff]);
+    const topicLen = new Uint8Array([(topicBytes.length >> 8) & 0xff, topicBytes.length & 0xff]);
+    const packet = this._buildPacket(0xa2, varHeader, topicLen, topicBytes);
     this.ws.send(packet);
   }
 
@@ -248,45 +405,58 @@ class MiniMqttClient {
     if (!this.connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
       throw new Error('Nicht mit dem Synchronisations-Server verbunden.');
     }
-    const topicBytes = new TextEncoder().encode(topic);
-    const msgBytes = new TextEncoder().encode(message);
-    const remainingLength = 2 + topicBytes.length + msgBytes.length;
-
-    const lenBytes = [];
-    let x = remainingLength;
-    do {
-      let encodedByte = x % 128;
-      x = Math.floor(x / 128);
-      if (x > 0) encodedByte = encodedByte | 128;
-      lenBytes.push(encodedByte);
-    } while (x > 0);
-
-    const firstByte = retain ? 0x31 : 0x30; // 0x31 = PUBLISH QoS 0 mit RETAIN-Flag
-    const header = [
-      firstByte,
-      ...lenBytes,
-      (topicBytes.length >> 8) & 0xff,
-      topicBytes.length & 0xff,
-      ...topicBytes
-    ];
-    const packet = new Uint8Array([...header, ...msgBytes]);
+    const topicBytes = this._textEncoder.encode(topic);
+    const msgBytes = this._textEncoder.encode(message);
+    const firstByte = retain ? 0x31 : 0x30; // PUBLISH QoS 0 (+ optional RETAIN)
+    const topicLen = new Uint8Array([(topicBytes.length >> 8) & 0xff, topicBytes.length & 0xff]);
+    const packet = this._buildPacket(firstByte, topicLen, topicBytes, msgBytes);
     this.ws.send(packet);
+  }
+
+  publishQoS1(topic, message, retain = true, timeoutMs = 7000) {
+    if (!this.connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new Error('Nicht mit dem Synchronisations-Server verbunden.'));
+    }
+    const topicBytes = this._textEncoder.encode(topic);
+    const msgBytes = this._textEncoder.encode(message);
+    const packetId = this._nextPacketId();
+    const firstByte = retain ? 0x33 : 0x32; // PUBLISH QoS 1 (+ optional RETAIN)
+    const topicLen = new Uint8Array([(topicBytes.length >> 8) & 0xff, topicBytes.length & 0xff]);
+    const pidBytes = new Uint8Array([(packetId >> 8) & 0xff, packetId & 0xff]);
+    const packet = this._buildPacket(firstByte, topicLen, topicBytes, pidBytes, msgBytes);
+
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingPubacks.delete(packetId);
+        reject(new Error('PUBACK Timeout vom Sync-Server'));
+      }, timeoutMs);
+      this.pendingPubacks.set(packetId, { resolve, reject, timer });
+      try {
+        this.ws.send(packet);
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingPubacks.delete(packetId);
+        reject(err);
+      }
+    });
   }
 
   close() {
     this.shouldReconnect = false;
     clearTimeout(this.reconnectTimer);
     clearInterval(this.pingTimer);
+    this._rejectPendingAcks('Client geschlossen');
     if (this.ws) {
-      try { this.ws.close(); } catch(e) {}
+      try { this.ws.close(); } catch (e) {}
     }
     this.connected = false;
     this.subscriptions.clear();
+    this._rxBuffer = new Uint8Array(0);
   }
 }
 
 // =============================================================================
-// HAUPT-SYNCHRONISATIONS-ENGINE (E2EE + WEBSOCKET MQTT)
+// HAUPT-SYNCHRONISATIONS-ENGINE (E2EE v3 + SYNC-KONTO + MULTI-BROKER QUORUM)
 // =============================================================================
 const SyncEngine = {
   activeListener: null,
@@ -294,17 +464,24 @@ const SyncEngine = {
   lastSyncTime: null,
   processedMessageIds: new Set(),
   mqttClient: null,
+  accountNotifyClient: null,
   isImporting: false,
   mailboxPushTimer: null,
   isCheckingMailbox: false,
   isPostingMailbox: false,
+  isAccountSyncing: false,
   mailboxListenerActive: false,
+  lastAutoPullAt: 0,
+  lastServerStatus: '',
+  CHUNK_THRESHOLD: 42000,
+  CHUNK_SIZE: 36000,
 
-  // Ausfallsichere Broker-Liste über WebSockets (Standard-WSS Ports)
+  // Ausfallsichere Multi-Broker-Liste über WebSockets (inkl. Port 443 für strenge Firewalls)
   BROKERS: [
     'wss://broker.emqx.io:8084/mqtt',
     'wss://broker.hivemq.com:8884/mqtt',
-    'wss://test.mosquitto.org:8081'
+    'wss://test.mosquitto.org:8081',
+    'wss://mqtt.eclipseprojects.io:443/mqtt'
   ],
 
   getActivePairingCode() {
@@ -338,12 +515,113 @@ const SyncEngine = {
     return Array.from(codes);
   },
 
+  getDeviceId() {
+    let id = this.getPersistentItem('haushaltsbuch_sync_device_id');
+    if (!id && typeof window !== 'undefined' && window.__PAIRED_DEVICE__ && window.__PAIRED_DEVICE__.deviceId) {
+      id = String(window.__PAIRED_DEVICE__.deviceId).trim();
+      if (id) this.setPersistentItem('haushaltsbuch_sync_device_id', id);
+    }
+    if (!id) {
+      const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
+      const buf = new Uint8Array(12);
+      try {
+        crypto.getRandomValues(buf);
+      } catch (e) {
+        for (let i = 0; i < 12; i++) buf[i] = Math.floor(Math.random() * 256);
+      }
+      let suffix = '';
+      for (let i = 0; i < 12; i++) suffix += chars[buf[i] % chars.length];
+      id = 'dev_' + suffix;
+      this.setPersistentItem('haushaltsbuch_sync_device_id', id);
+    }
+    return id;
+  },
+
+  getSyncAccount() {
+    try {
+      const raw = this.getPersistentItem('haushaltsbuch_sync_account');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.channelId && parsed.syncSecret && parsed.username) {
+          return parsed;
+        }
+      }
+      if (typeof window !== 'undefined' && window.__PAIRED_DEVICE__ && window.__PAIRED_DEVICE__.syncAccount) {
+        const diskAcc = window.__PAIRED_DEVICE__.syncAccount;
+        if (diskAcc && diskAcc.channelId && diskAcc.syncSecret && diskAcc.username) {
+          this.setPersistentItem('haushaltsbuch_sync_account', JSON.stringify(diskAcc));
+          return diskAcc;
+        }
+      }
+    } catch (e) {}
+    return null;
+  },
+
+  hasSyncAccount() {
+    return !!this.getSyncAccount();
+  },
+
+  saveSyncAccount(accountObj) {
+    if (!accountObj || !accountObj.channelId || !accountObj.syncSecret || !accountObj.username) return;
+    const clean = {
+      version: 3,
+      username: String(accountObj.username).trim().toLowerCase(),
+      displayUsername: String(accountObj.displayUsername || accountObj.username).trim(),
+      channelId: String(accountObj.channelId),
+      syncSecret: String(accountObj.syncSecret),
+      fingerprint: String(accountObj.fingerprint || (accountObj.channelId.substring(0, 4) + '-' + accountObj.channelId.substring(4, 8)).toUpperCase()),
+      connectedAt: accountObj.connectedAt || new Date().toISOString(),
+      autoSync: accountObj.autoSync !== false,
+      customServerUrl: (accountObj.customServerUrl || '').trim()
+    };
+    this.setPersistentItem('haushaltsbuch_sync_account', JSON.stringify(clean));
+    this._persistPairingToDisk(this.getPairedDevices());
+    return clean;
+  },
+
+  getKnownAccountDevices() {
+    try {
+      const raw = this.getPersistentItem('haushaltsbuch_sync_account_devices');
+      if (raw) {
+        const arr = JSON.parse(raw);
+        if (Array.isArray(arr)) return arr;
+      }
+    } catch (e) {}
+    return [];
+  },
+
+  recordAccountDevice(info) {
+    if (!info || (!info.deviceId && !info.name)) return;
+    const myId = this.getDeviceId();
+    if (info.deviceId && info.deviceId === myId) return;
+    const list = this.getKnownAccountDevices();
+    const key = info.deviceId ? String(info.deviceId) : String(info.name).trim().toLowerCase();
+    const nowTs = Number(info.lastSeen || Date.now());
+    const dName = String(info.name || info.sender || 'Gerät').trim();
+    const dType = info.deviceType || info.type || this.getDeviceType(dName);
+    const filtered = list.filter(item => {
+      if (!item) return false;
+      if (info.deviceId && item.deviceId) return item.deviceId !== info.deviceId;
+      return String(item.name || '').trim().toLowerCase() !== dName.toLowerCase();
+    });
+    filtered.unshift({
+      deviceId: info.deviceId || key,
+      name: dName,
+      type: dType,
+      lastSeen: nowTs,
+      timeStr: new Date(nowTs).toLocaleDateString('de-DE') + ' um ' + new Date(nowTs).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' })
+    });
+    const trimmed = filtered.slice(0, 20);
+    this.setPersistentItem('haushaltsbuch_sync_account_devices', JSON.stringify(trimmed));
+  },
+
   isPaired() {
+    if (this.hasSyncAccount()) return true;
     const paired = this.getPairedDevices();
     if (paired.length > 0) return true;
     return !!this.getPersistentItem('haushaltsbuch_sync_connected') || 
            !!this.getPersistentItem('haushaltsbuch_sync_connected_code') || 
-           (typeof window !== 'undefined' && window.__PAIRED_DEVICE__ && !!window.__PAIRED_DEVICE__.code);
+           (typeof window !== 'undefined' && window.__PAIRED_DEVICE__ && (!!window.__PAIRED_DEVICE__.code || !!window.__PAIRED_DEVICE__.syncAccount));
   },
 
   getRemovedDevices() {
@@ -417,8 +695,27 @@ const SyncEngine = {
 
   restorePersistentState() {
     try {
+      // Desktop: Sync-Konto & Device-ID aus Rust-Disk-Datei wiederherstellen falls LocalStorage geleert wurde
+      if (typeof window !== 'undefined' && window.__PAIRED_DEVICE__) {
+        if (window.__PAIRED_DEVICE__.deviceId && typeof localStorage !== 'undefined' && !localStorage.getItem('haushaltsbuch_sync_device_id')) {
+          localStorage.setItem('haushaltsbuch_sync_device_id', String(window.__PAIRED_DEVICE__.deviceId));
+        }
+        if (window.__PAIRED_DEVICE__.syncAccount && typeof localStorage !== 'undefined' && !localStorage.getItem('haushaltsbuch_sync_account')) {
+          localStorage.setItem('haushaltsbuch_sync_account', JSON.stringify(window.__PAIRED_DEVICE__.syncAccount));
+        }
+        if (Array.isArray(window.__PAIRED_DEVICE__.accountDevices) && typeof localStorage !== 'undefined' && !localStorage.getItem('haushaltsbuch_sync_account_devices')) {
+          localStorage.setItem('haushaltsbuch_sync_account_devices', JSON.stringify(window.__PAIRED_DEVICE__.accountDevices));
+        }
+      }
+
       if (typeof window !== 'undefined' && window.AndroidBiometrics && typeof window.AndroidBiometrics.getPreference === 'function') {
         const keys = [
+          'haushaltsbuch_sync_account',
+          'haushaltsbuch_sync_device_id',
+          'haushaltsbuch_sync_account_devices',
+          'haushaltsbuch_sync_revision',
+          'haushaltsbuch_sync_dirty',
+          'haushaltsbuch_sync_account_last_sync',
           'haushaltsbuch_sync_code',
           'haushaltsbuch_sync_devicename',
           'haushaltsbuch_sync_paired_devices',
@@ -454,9 +751,11 @@ const SyncEngine = {
                   }
                 } catch (e) {}
               }
-            } else if (k === 'haushaltsbuch_sync_code') {
-              // Android SharedPreferences ist der unzerstörbare Master-Schlüssel für diesen Kopplungscode!
-              if (typeof localStorage !== 'undefined') localStorage.setItem(k, nativeVal);
+            } else if (k === 'haushaltsbuch_sync_code' || k === 'haushaltsbuch_sync_device_id' || k === 'haushaltsbuch_sync_account') {
+              // Android SharedPreferences ist der unzerstörbare Master-Schlüssel
+              if (!localVal || k === 'haushaltsbuch_sync_code') {
+                if (typeof localStorage !== 'undefined') localStorage.setItem(k, nativeVal);
+              }
             } else if (k === 'haushaltsbuch_sync_devicename') {
               if (!localVal || /^(PC|Handy)-[A-Z0-9]{4}$/i.test(localVal)) {
                 if (typeof localStorage !== 'undefined') localStorage.setItem(k, nativeVal);
@@ -694,15 +993,23 @@ const SyncEngine = {
   _persistPairingToDisk(pairedList) {
     try {
       const primary = (pairedList && pairedList.length > 0) ? pairedList[0] : null;
-      const payloadObj = primary ? {
-        device: primary.name,
-        code: primary.code,
-        time: primary.time,
-        devices: pairedList
-      } : {};
+      const syncAccount = this.getSyncAccount();
+      const deviceId = this.getDeviceId();
+      const accountDevices = this.getKnownAccountDevices();
+      const payloadObj = {};
+
+      if (primary) {
+        payloadObj.device = primary.name;
+        payloadObj.code = primary.code;
+        payloadObj.time = primary.time;
+        payloadObj.devices = pairedList;
+      }
+      if (deviceId) payloadObj.deviceId = deviceId;
+      if (syncAccount) payloadObj.syncAccount = syncAccount;
+      if (accountDevices && accountDevices.length > 0) payloadObj.accountDevices = accountDevices;
 
       if (typeof window !== 'undefined') {
-        window.__PAIRED_DEVICE__ = primary ? payloadObj : null;
+        window.__PAIRED_DEVICE__ = (primary || syncAccount) ? payloadObj : null;
       }
 
       if (typeof fetch === 'function' && typeof window !== 'undefined') {
@@ -920,11 +1227,108 @@ const SyncEngine = {
     return code;
   },
 
-  // 3. KRYPTOGRAPHISCHE PRIMITIVE (WEB CRYPTO API)
+  // 3. KRYPTOGRAPHISCHE PRIMITIVE (WEB CRYPTO API + GZIP + ZERO-KNOWLEDGE SYNC-KONTO)
   async sha256Hex(str) {
     const enc = new TextEncoder();
     const hash = await crypto.subtle.digest('SHA-256', enc.encode(str));
     return Array.from(new Uint8Array(hash)).map(b => b.toString(16).padStart(2, '0')).join('');
+  },
+
+  _bytesToHex(buf) {
+    return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+  },
+
+  _hexToBytes(hex) {
+    if (!hex || typeof hex !== 'string') return new Uint8Array(0);
+    const pairs = hex.match(/.{1,2}/g) || [];
+    return new Uint8Array(pairs.map(byte => parseInt(byte, 16)));
+  },
+
+  async _compressBytes(bytes) {
+    try {
+      if (typeof CompressionStream === 'function' && typeof Response === 'function') {
+        const cs = new CompressionStream('gzip');
+        const writer = cs.writable.getWriter();
+        writer.write(bytes);
+        writer.close();
+        const compressedBuf = await new Response(cs.readable).arrayBuffer();
+        const compressed = new Uint8Array(compressedBuf);
+        if (compressed.byteLength > 0 && compressed.byteLength < bytes.byteLength) {
+          return { bytes: compressed, cmp: 'gzip' };
+        }
+      }
+    } catch (e) {}
+    return { bytes: bytes, cmp: 'none' };
+  },
+
+  async _decompressBytes(bytes, cmp) {
+    if (cmp !== 'gzip') return bytes;
+    if (typeof DecompressionStream !== 'function' || typeof Response !== 'function') {
+      throw new Error('Gzip-Dekomprimierung wird von diesem Browser nicht unterstützt.');
+    }
+    const ds = new DecompressionStream('gzip');
+    const writer = ds.writable.getWriter();
+    writer.write(bytes);
+    writer.close();
+    const decompressedBuf = await new Response(ds.readable).arrayBuffer();
+    return new Uint8Array(decompressedBuf);
+  },
+
+  async deriveAccountCredentials(username, password) {
+    const displayUsername = String(username || '').trim();
+    const normUser = displayUsername.toLowerCase();
+    const rawPass = String(password || '');
+
+    if (normUser.length < 3) {
+      throw new Error('Bitte gib einen Benutzernamen mit mindestens 3 Zeichen ein.');
+    }
+    if (rawPass.length < 6) {
+      throw new Error('Bitte gib ein Passwort mit mindestens 6 Zeichen ein.');
+    }
+
+    const enc = new TextEncoder();
+    const combinedInput = enc.encode(normUser + '\u0000' + rawPass);
+    const baseKey = await crypto.subtle.importKey(
+      'raw',
+      combinedInput,
+      'PBKDF2',
+      false,
+      ['deriveBits']
+    );
+
+    const channelBits = await crypto.subtle.deriveBits(
+      {
+        name: 'PBKDF2',
+        salt: enc.encode('finanzapp-sync-v3-channel::' + normUser),
+        iterations: 150000,
+        hash: 'SHA-256'
+      },
+      baseKey,
+      256
+    );
+    const encBits = await crypto.subtle.deriveBits(
+      {
+        name: 'PBKDF2',
+        salt: enc.encode('finanzapp-sync-v3-enc::' + normUser),
+        iterations: 150000,
+        hash: 'SHA-256'
+      },
+      baseKey,
+      256
+    );
+
+    const channelId = (await this.sha256Hex(this._bytesToHex(channelBits))).substring(0, 32);
+    const syncSecret = this._bytesToHex(encBits);
+    const fingerprint = (channelId.substring(0, 4) + '-' + channelId.substring(4, 8)).toUpperCase();
+
+    return {
+      version: 3,
+      username: normUser,
+      displayUsername: displayUsername,
+      channelId: channelId,
+      syncSecret: syncSecret,
+      fingerprint: fingerprint
+    };
   },
 
   async deriveKey(pairingCode, saltBytes) {
@@ -951,48 +1355,73 @@ const SyncEngine = {
     );
   },
 
-  async encrypt(dataObj, pairingCode) {
+  async encrypt(dataObj, pairingCode, options = {}) {
     const salt = crypto.getRandomValues(new Uint8Array(16));
     const iv = crypto.getRandomValues(new Uint8Array(12));
     const key = await this.deriveKey(pairingCode, salt);
 
     const enc = new TextEncoder();
-    const plaintext = enc.encode(JSON.stringify(dataObj));
+    const rawBytes = enc.encode(JSON.stringify(dataObj));
+
+    const useCompact = options.compact !== false;
+    let payloadBytes = rawBytes;
+    let cmp = 'none';
+    if (useCompact) {
+      const compRes = await this._compressBytes(rawBytes);
+      payloadBytes = compRes.bytes;
+      cmp = compRes.cmp;
+    }
 
     const ciphertext = await crypto.subtle.encrypt(
       { name: 'AES-GCM', iv: iv },
       key,
-      plaintext
+      payloadBytes
     );
 
-    const toHex = (buf) => Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+    if (useCompact) {
+      return {
+        v: 3,
+        enc: 'b64',
+        cmp: cmp,
+        salt: this.uint8ArrayToBase64(salt),
+        iv: this.uint8ArrayToBase64(iv),
+        ct: this.uint8ArrayToBase64(new Uint8Array(ciphertext))
+      };
+    }
+
     return {
-      salt: toHex(salt),
-      iv: toHex(iv),
-      ct: toHex(ciphertext)
+      salt: this._bytesToHex(salt),
+      iv: this._bytesToHex(iv),
+      ct: this._bytesToHex(ciphertext)
     };
   },
 
   async decrypt(payload, pairingCode) {
-    const fromHex = (hex) => new Uint8Array(hex.match(/.{1,2}/g).map(byte => parseInt(byte, 16)));
-    const salt = fromHex(payload.salt);
-    const iv = fromHex(payload.iv);
-    const ciphertext = fromHex(payload.ct);
+    if (!payload || !payload.salt || !payload.iv || !payload.ct) {
+      throw new Error('Ungültiges verschlüsseltes Paket');
+    }
+    const isB64 = payload.enc === 'b64';
+    const salt = isB64 ? this.base64ToUint8Array(payload.salt) : this._hexToBytes(payload.salt);
+    const iv = isB64 ? this.base64ToUint8Array(payload.iv) : this._hexToBytes(payload.iv);
+    const ciphertext = isB64 ? this.base64ToUint8Array(payload.ct) : this._hexToBytes(payload.ct);
 
     const key = await this.deriveKey(pairingCode, salt);
-    const decrypted = await crypto.subtle.decrypt(
+    const decryptedBuf = await crypto.subtle.decrypt(
       { name: 'AES-GCM', iv: iv },
       key,
       ciphertext
     );
 
+    const plainBytes = await this._decompressBytes(new Uint8Array(decryptedBuf), payload.cmp || 'none');
     const dec = new TextDecoder();
-    return JSON.parse(dec.decode(decrypted));
+    return JSON.parse(dec.decode(plainBytes));
   },
 
   async decryptWithAnyKnownCode(payload, preferredCode = null) {
     const candidates = new Set();
     if (preferredCode) candidates.add(preferredCode.trim().toUpperCase());
+    const acc = this.getSyncAccount();
+    if (acc && acc.syncSecret) candidates.add(acc.syncSecret.trim().toUpperCase());
     const myCode = this.getPairingCode();
     if (myCode) candidates.add(myCode.trim().toUpperCase());
     this.getAllActivePairingCodes().forEach(c => candidates.add(c));
@@ -1024,6 +1453,628 @@ const SyncEngine = {
       return `${base}/${cleanDev}`;
     }
     return base;
+  },
+
+  // 4c. SYNC-KONTO v3 TOPICS & MULTI-BROKER QUORUM ENGINE (OHNE DASS EIN ANDERES GERÄT AN SEIN MUSS!)
+  getAccountBaseTopic(channelId) {
+    if (!channelId) return null;
+    return `finanzapp/v3/acc/${channelId}`;
+  },
+
+  _getNextRevision() {
+    const cur = Number(this.getPersistentItem('haushaltsbuch_sync_revision') || 0);
+    const next = cur + 1;
+    this.setPersistentItem('haushaltsbuch_sync_revision', String(next));
+    return next;
+  },
+
+  _getSeenSnapshotsMap() {
+    try {
+      const raw = this.getPersistentItem('haushaltsbuch_sync_v3_seen');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') return parsed;
+      }
+    } catch (e) {}
+    return {};
+  },
+
+  _markSnapshotSeen(senderId, timestamp, stateHash) {
+    if (!senderId) return;
+    const map = this._getSeenSnapshotsMap();
+    map[senderId] = { ts: Number(timestamp || Date.now()), hash: String(stateHash || '') };
+    this.setPersistentItem('haushaltsbuch_sync_v3_seen', JSON.stringify(map));
+  },
+
+  _isVaultCurrentlyUnlocked() {
+    return typeof cryptoKey !== 'undefined' && cryptoKey !== null && typeof appState !== 'undefined' && appState !== null;
+  },
+
+  _hasLocalVaultData() {
+    try {
+      const storedEnc = (typeof localStorage !== 'undefined' && (localStorage.getItem('barrierefreie_finanzen_enc_v1') || localStorage.getItem('haushaltsbuch_vault_data'))) ||
+                        (typeof window !== 'undefined' && window.__DISK_VAULT__ && window.__DISK_VAULT__.vault);
+      const storedSalt = (typeof localStorage !== 'undefined' && (localStorage.getItem('barrierefreie_finanzen_salt_v1') || localStorage.getItem('haushaltsbuch_vault_salt'))) ||
+                         (typeof window !== 'undefined' && window.__DISK_VAULT__ && window.__DISK_VAULT__.salt);
+      return !!(storedEnc && storedSalt);
+    } catch (e) {
+      return false;
+    }
+  },
+
+  async _publishPayloadWithChunking(client, baseTopic, slotTopic, payloadStr) {
+    if (payloadStr.length <= this.CHUNK_THRESHOLD) {
+      await client.publishQoS1(slotTopic, payloadStr, true, 7500);
+      return;
+    }
+    const fullHash = await this.sha256Hex(payloadStr);
+    const chunkId = fullHash.substring(0, 16);
+    const totalChunks = Math.ceil(payloadStr.length / this.CHUNK_SIZE);
+    for (let i = 0; i < totalChunks; i++) {
+      const slice = payloadStr.substring(i * this.CHUNK_SIZE, (i + 1) * this.CHUNK_SIZE);
+      await client.publishQoS1(`${baseTopic}/chunks/${chunkId}/${i}`, slice, true, 7500);
+    }
+    const manifest = JSON.stringify({
+      chunked: true,
+      version: 3,
+      chunkId: chunkId,
+      totalChunks: totalChunks,
+      sha256: fullHash,
+      ts: Date.now()
+    });
+    await client.publishQoS1(slotTopic, manifest, true, 7500);
+  },
+
+  async _pushToSingleBroker(url, baseTopic, deviceId, snapshotStr, metaStr, notifyStr) {
+    const client = new MiniMqttClient([url]);
+    try {
+      await client.connectDirect(url, 'acc_pub_' + deviceId.slice(-6) + '_' + Math.random().toString(36).substring(2, 6), 4500);
+      await this._publishPayloadWithChunking(client, baseTopic, `${baseTopic}/dev/${deviceId}`, snapshotStr);
+      await this._publishPayloadWithChunking(client, baseTopic, `${baseTopic}/latest`, snapshotStr);
+      await client.publishQoS1(`${baseTopic}/meta/${deviceId}`, metaStr, true, 5000);
+      if (notifyStr) {
+        try { client.publish(`${baseTopic}/notify`, notifyStr, false); } catch (e) {}
+      }
+      return { url, ok: true };
+    } finally {
+      setTimeout(() => { try { client.close(); } catch (e) {} }, 250);
+    }
+  },
+
+  async _pullFromSingleBroker(url, baseTopic, deviceId) {
+    const client = new MiniMqttClient([url]);
+    const rawByTopic = new Map();
+    let lastMsgTime = Date.now();
+    try {
+      await client.connectDirect(url, 'acc_sub_' + deviceId.slice(-6) + '_' + Math.random().toString(36).substring(2, 6), 4500);
+      await client.subscribeAsync(`${baseTopic}/#`, (topic, payload) => {
+        if (payload && typeof payload === 'string' && payload.length > 0) {
+          rawByTopic.set(topic, payload);
+          lastMsgTime = Date.now();
+        }
+      }, 4000);
+
+      // Warte auf alle Retained-Nachrichten (adaptiv: mind. 650ms, verlängert solange Pakete/Chunks eintreffen, max. 2600ms)
+      const startWait = Date.now();
+      await new Promise((resolve) => {
+        const check = () => {
+          const elapsed = Date.now() - startWait;
+          const idle = Date.now() - lastMsgTime;
+          if ((elapsed >= 650 && idle >= 380) || elapsed >= 2600) {
+            resolve();
+          } else {
+            setTimeout(check, 120);
+          }
+        };
+        setTimeout(check, 220);
+      });
+
+      return { url, ok: true, rawByTopic };
+    } finally {
+      try { client.close(); } catch (e) {}
+    }
+  },
+
+  async _reassemblePayloadMap(brokerResults, baseTopic) {
+    const chunkStore = new Map(); // chunkId -> Map(idx -> string)
+    const slotEntries = []; // { brokerUrl, topic, raw }
+
+    for (const res of brokerResults) {
+      if (!res || !res.ok || !res.rawByTopic) continue;
+      for (const [topic, raw] of res.rawByTopic.entries()) {
+        const chunkPrefix = `${baseTopic}/chunks/`;
+        if (topic.startsWith(chunkPrefix)) {
+          const rest = topic.slice(chunkPrefix.length);
+          const parts = rest.split('/');
+          if (parts.length === 2) {
+            const cid = parts[0];
+            const idx = parseInt(parts[1], 10);
+            if (!isNaN(idx) && idx >= 0) {
+              if (!chunkStore.has(cid)) chunkStore.set(cid, new Map());
+              chunkStore.get(cid).set(idx, raw);
+            }
+          }
+        } else if (!topic.endsWith('/notify')) {
+          slotEntries.push({ brokerUrl: res.url, topic, raw });
+        }
+      }
+    }
+
+    const resolved = [];
+    for (const entry of slotEntries) {
+      try {
+        const parsed = JSON.parse(entry.raw);
+        if (parsed && parsed.chunked && parsed.chunkId && parsed.totalChunks > 0) {
+          const chunksMap = chunkStore.get(parsed.chunkId);
+          if (!chunksMap || chunksMap.size < parsed.totalChunks) continue;
+          let fullStr = '';
+          let complete = true;
+          for (let i = 0; i < parsed.totalChunks; i++) {
+            if (!chunksMap.has(i)) { complete = false; break; }
+            fullStr += chunksMap.get(i);
+          }
+          if (!complete) continue;
+          if (parsed.sha256) {
+            const verifyHash = await this.sha256Hex(fullStr);
+            if (verifyHash !== parsed.sha256) continue;
+          }
+          const innerObj = JSON.parse(fullStr);
+          resolved.push({ brokerUrl: entry.brokerUrl, topic: entry.topic, payload: innerObj });
+        } else if (parsed && parsed.ct && parsed.iv && parsed.salt) {
+          resolved.push({ brokerUrl: entry.brokerUrl, topic: entry.topic, payload: parsed });
+        }
+      } catch (e) {}
+    }
+    return resolved;
+  },
+
+  async _pushToCustomServer(account, snapshotStr) {
+    if (!account || !account.customServerUrl || typeof fetch !== 'function') return null;
+    try {
+      const base = account.customServerUrl.replace(/\/+$/, '');
+      const url = `${base}/${account.channelId}.json`;
+      const resp = await fetch(url, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: snapshotStr
+      });
+      return { url, ok: resp.ok };
+    } catch (e) {
+      return { url: account.customServerUrl, ok: false };
+    }
+  },
+
+  async _pullFromCustomServer(account, baseTopic) {
+    if (!account || !account.customServerUrl || typeof fetch !== 'function') return null;
+    try {
+      const base = account.customServerUrl.replace(/\/+$/, '');
+      const url = `${base}/${account.channelId}.json`;
+      const resp = await fetch(url, { method: 'GET', cache: 'no-store' });
+      if (!resp.ok) return { url, ok: false, rawByTopic: new Map() };
+      const text = await resp.text();
+      const map = new Map();
+      if (text && text.trim()) map.set(`${baseTopic}/latest`, text.trim());
+      return { url, ok: true, rawByTopic: map };
+    } catch (e) {
+      return { url: account.customServerUrl, ok: false, rawByTopic: new Map() };
+    }
+  },
+
+  async pushAccountState(onStatusUpdate = null, options = {}) {
+    const account = this.getSyncAccount();
+    if (!account) {
+      if (onStatusUpdate) onStatusUpdate('error', '⚠️ Noch kein Sync-Konto angemeldet.');
+      return { ok: false, confirmedBrokers: 0 };
+    }
+    if (!this._isVaultCurrentlyUnlocked()) {
+      this.setPersistentItem('haushaltsbuch_sync_dirty', 'true');
+      return { ok: false, reason: 'locked', confirmedBrokers: 0 };
+    }
+
+    const forceOverwrite = Boolean(options.forceOverwrite);
+    const silent = Boolean(options.silent);
+    const myDeviceId = this.getDeviceId();
+    const myDeviceName = this.getDeviceName();
+    const myDeviceType = this.getDeviceType(myDeviceName);
+    const baseTopic = this.getAccountBaseTopic(account.channelId);
+
+    if (this.isPostingMailbox && !options.bypassLock) {
+      this.setPersistentItem('haushaltsbuch_sync_dirty', 'true');
+      return { ok: false, reason: 'busy', confirmedBrokers: 0 };
+    }
+    this.isPostingMailbox = true;
+
+    try {
+      if (!silent && onStatusUpdate) {
+        onStatusUpdate('syncing', forceOverwrite
+          ? '📤 Verschlüssele & hinterlege Master-Stand auf allen Sync-Servern...'
+          : '☁️ Verschlüssele & lade neuesten Stand auf Sync-Server hoch...');
+      }
+
+      const vaultData = await this.exportCurrentVaultData();
+      const stateHash = await this.sha256Hex(JSON.stringify(vaultData.appState || vaultData));
+      const revision = this._getNextRevision();
+      const nowTs = Date.now();
+
+      const snapshotEnvelope = {
+        type: 'ACCOUNT_SNAPSHOT',
+        version: 3,
+        mode: forceOverwrite ? 'FORCE_OVERWRITE' : 'MERGE',
+        forceOverwrite: forceOverwrite,
+        revision: revision,
+        timestamp: nowTs,
+        senderId: myDeviceId,
+        sender: myDeviceName,
+        deviceType: myDeviceType,
+        stateHash: stateHash,
+        vault: vaultData
+      };
+
+      const metaEnvelope = {
+        type: 'ACCOUNT_DEVICE_META',
+        version: 3,
+        deviceId: myDeviceId,
+        name: myDeviceName,
+        deviceType: myDeviceType,
+        lastSeen: nowTs
+      };
+
+      const notifyEnvelope = {
+        type: 'ACCOUNT_NOTIFY',
+        version: 3,
+        senderId: myDeviceId,
+        sender: myDeviceName,
+        timestamp: nowTs,
+        stateHash: stateHash
+      };
+
+      const encSnapshot = await this.encrypt(snapshotEnvelope, account.syncSecret, { compact: true });
+      const encMeta = await this.encrypt(metaEnvelope, account.syncSecret, { compact: true });
+      const encNotify = await this.encrypt(notifyEnvelope, account.syncSecret, { compact: true });
+
+      const snapshotStr = JSON.stringify(encSnapshot);
+      const metaStr = JSON.stringify(encMeta);
+      const notifyStr = JSON.stringify(encNotify);
+
+      const tasks = this.BROKERS.map(url =>
+        this._pushToSingleBroker(url, baseTopic, myDeviceId, snapshotStr, metaStr, notifyStr)
+          .catch(err => ({ url, ok: false, error: err.message }))
+      );
+      if (account.customServerUrl) {
+        tasks.push(this._pushToCustomServer(account, snapshotStr));
+      }
+
+      const results = await Promise.all(tasks);
+      const confirmed = results.filter(r => r && r.ok).length;
+      const totalTargets = results.length;
+
+      if (confirmed === 0) {
+        this.setPersistentItem('haushaltsbuch_sync_dirty', 'true');
+        this.lastServerStatus = `0/${totalTargets} Sync-Server erreichbar (Offline-Warteschlange aktiv)`;
+        if (onStatusUpdate) {
+          onStatusUpdate('error', '⚠️ Keine Internetverbindung zu den Sync-Servern. Deine Änderungen werden automatisch hochgeladen, sobald du wieder online bist.');
+        }
+        return { ok: false, confirmedBrokers: 0, totalTargets };
+      }
+
+      this.removePersistentItem('haushaltsbuch_sync_dirty');
+      this._markSnapshotSeen(myDeviceId, nowTs, stateHash);
+      this.setPersistentItem('haushaltsbuch_sync_last_hash', stateHash);
+
+      const timeStr = new Date(nowTs).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' });
+      const fullTimeStr = new Date(nowTs).toLocaleDateString('de-DE') + ' um ' + timeStr;
+      this.setPersistentItem('haushaltsbuch_sync_account_last_sync', fullTimeStr);
+      this.setPersistentItem('haushaltsbuch_mailbox_last_sync', timeStr);
+      this.setPersistentItem('haushaltsbuch_sync_connected_time', fullTimeStr);
+      this.lastSyncTime = new Date(nowTs);
+      this.lastServerStatus = `${confirmed}/${totalTargets} Sync-Server bestätigt (${timeStr})`;
+
+      if (typeof updateSyncConnectedUI === 'function') updateSyncConnectedUI();
+
+      const msg = forceOverwrite
+        ? `✅ Master-Stand verschlüsselt hinterlegt (${confirmed}/${totalTargets} Server, ${timeStr}). Andere Geräte übernehmen 1:1 beim nächsten Start!`
+        : `✅ Neueste Daten sicher im Sync-Konto gespeichert (${confirmed}/${totalTargets} Server, ${timeStr}).`;
+      if (!silent && onStatusUpdate) onStatusUpdate('success', msg);
+      if (!silent && typeof announceNVDA === 'function') announceNVDA(msg, true);
+
+      return { ok: true, confirmedBrokers: confirmed, totalTargets, stateHash, timestamp: nowTs };
+    } catch (err) {
+      this.setPersistentItem('haushaltsbuch_sync_dirty', 'true');
+      console.warn('[SyncEngine] pushAccountState error:', err);
+      if (!silent && onStatusUpdate) onStatusUpdate('error', '⚠️ Sync-Upload fehlgeschlagen: ' + err.message);
+      return { ok: false, error: err.message, confirmedBrokers: 0 };
+    } finally {
+      this.isPostingMailbox = false;
+    }
+  },
+
+  async pullAccountLatest(onStatusUpdate = null, options = {}) {
+    const account = this.getSyncAccount();
+    if (!account) {
+      if (onStatusUpdate) onStatusUpdate('error', '⚠️ Noch kein Sync-Konto angemeldet.');
+      return { ok: false, applied: 0, found: 0 };
+    }
+    if (this.isAccountSyncing && !options.bypassLock) {
+      return { ok: false, reason: 'busy', applied: 0, found: 0 };
+    }
+    this.isAccountSyncing = true;
+
+    const silent = Boolean(options.silent);
+    const forcePull = Boolean(options.forcePull);
+    const isInitialLogin = Boolean(options.isInitialLogin);
+    const myDeviceId = this.getDeviceId();
+    const baseTopic = this.getAccountBaseTopic(account.channelId);
+
+    try {
+      if (!silent && onStatusUpdate) {
+        onStatusUpdate('connecting', `☁️ Suche neuesten Stand für Konto „${account.displayUsername}“ auf allen Sync-Servern...`);
+      }
+
+      const tasks = this.BROKERS.map(url =>
+        this._pullFromSingleBroker(url, baseTopic, myDeviceId)
+          .catch(err => ({ url, ok: false, error: err.message, rawByTopic: new Map() }))
+      );
+      if (account.customServerUrl) {
+        tasks.push(this._pullFromCustomServer(account, baseTopic));
+      }
+
+      const brokerResults = await Promise.all(tasks);
+      const reachable = brokerResults.filter(r => r && r.ok);
+
+      if (reachable.length === 0) {
+        this.lastServerStatus = `0/${brokerResults.length} Sync-Server erreichbar (Offline)`;
+        if (!silent && onStatusUpdate) {
+          onStatusUpdate('error', '⚠️ Keine Sync-Server erreichbar. Bitte Internetverbindung prüfen.');
+        }
+        return { ok: false, applied: 0, found: 0, reachableBrokers: 0 };
+      }
+
+      const resolvedPayloads = await this._reassemblePayloadMap(reachable, baseTopic);
+      const seenMap = this._getSeenSnapshotsMap();
+      const snapshotsByKey = new Map();
+      const brokerLatestHash = new Map();
+
+      for (const item of resolvedPayloads) {
+        try {
+          const decrypted = await this.decrypt(item.payload, account.syncSecret);
+          if (!decrypted || !decrypted.type) continue;
+
+          if (decrypted.type === 'ACCOUNT_DEVICE_META') {
+            this.recordAccountDevice({
+              deviceId: decrypted.deviceId,
+              name: decrypted.name,
+              deviceType: decrypted.deviceType,
+              lastSeen: decrypted.lastSeen
+            });
+          } else if (decrypted.type === 'ACCOUNT_SNAPSHOT' && decrypted.vault) {
+            if (decrypted.senderId && decrypted.senderId !== myDeviceId) {
+              this.recordAccountDevice({
+                deviceId: decrypted.senderId,
+                name: decrypted.sender,
+                deviceType: decrypted.deviceType,
+                lastSeen: decrypted.timestamp
+              });
+            }
+            if (item.topic.endsWith('/latest') && decrypted.stateHash) {
+              brokerLatestHash.set(item.brokerUrl, decrypted.stateHash);
+            }
+            const dedupKey = `${decrypted.senderId || decrypted.sender || 'unknown'}::${decrypted.stateHash || decrypted.timestamp}`;
+            const prev = snapshotsByKey.get(dedupKey);
+            if (!prev || (decrypted.timestamp || 0) > (prev.timestamp || 0)) {
+              snapshotsByKey.set(dedupKey, decrypted);
+            }
+          }
+        } catch (e) {
+          // Anderes Passwort oder unlesbares Paket -> sicher ignorieren
+        }
+      }
+
+      const allSnapshots = Array.from(snapshotsByKey.values())
+        .sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0) || (a.revision || 0) - (b.revision || 0));
+
+      const hasLocalVault = this._hasLocalVaultData();
+      const localUnlocked = this._isVaultCurrentlyUnlocked();
+
+      // Welche Snapshots müssen angewendet werden?
+      const toApply = allSnapshots.filter(snap => {
+        const sid = snap.senderId || snap.sender || 'unknown';
+        // Eigene Snapshots nur übernehmen, wenn dieses Gerät komplett neu/leer ist!
+        if (sid === myDeviceId && hasLocalVault) {
+          return false;
+        }
+        if (isInitialLogin || forcePull || !hasLocalVault) {
+          return true;
+        }
+        const seen = seenMap[sid];
+        if (!seen) return true;
+        if (snap.stateHash && seen.hash && snap.stateHash === seen.hash) return false;
+        if (snap.timestamp && seen.ts && snap.timestamp <= seen.ts) return false;
+        return true;
+      });
+
+      let appliedCount = 0;
+      let lastSenderName = '';
+      let appliedForceOverwrite = false;
+
+      if (toApply.length > 0) {
+        // Prüfen ob ein Force-Overwrite-Snapshot dabei ist
+        let latestForceIdx = -1;
+        for (let i = 0; i < toApply.length; i++) {
+          if (toApply[i].forceOverwrite || toApply[i].mode === 'FORCE_OVERWRITE') {
+            latestForceIdx = i;
+          }
+        }
+
+        const orderedToApply = latestForceIdx >= 0 ? toApply.slice(latestForceIdx) : toApply;
+
+        for (let i = 0; i < orderedToApply.length; i++) {
+          const snap = orderedToApply[i];
+          const isForce = Boolean(i === 0 && (snap.forceOverwrite || snap.mode === 'FORCE_OVERWRITE'));
+          await this.importSyncedVaultData(snap.vault, silent ? null : onStatusUpdate, isForce);
+          this._markSnapshotSeen(snap.senderId || snap.sender || 'unknown', snap.timestamp, snap.stateHash);
+          appliedCount++;
+          lastSenderName = snap.sender || 'Partnergerät';
+          if (isForce) appliedForceOverwrite = true;
+        }
+      }
+
+      const nowTs = Date.now();
+      const timeStr = new Date(nowTs).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' });
+      const fullTimeStr = new Date(nowTs).toLocaleDateString('de-DE') + ' um ' + timeStr;
+      this.setPersistentItem('haushaltsbuch_sync_account_last_sync', fullTimeStr);
+      this.setPersistentItem('haushaltsbuch_mailbox_last_sync', timeStr);
+      this.lastSyncTime = new Date(nowTs);
+      this.lastAutoPullAt = nowTs;
+      this.lastServerStatus = `${reachable.length}/${brokerResults.length} Sync-Server online (${timeStr})`;
+
+      // Self-Healing & Auto-Upload:
+      // 1. Lokale Offline-Änderungen noch offen (dirty)
+      // 2. Zwei Geräte wurden zusammengeführt -> neuen kombinierten Stand für alle hochladen
+      // 3. Mindestens ein erreichbarer Broker hat den neuesten Stand verloren (Neustart!) -> selbstheilend nachliefern
+      // 4. Erst-Login auf Gerät mit lokalen Daten, aber Cloud war noch leer -> sofort hochladen!
+      const isDirty = this.getPersistentItem('haushaltsbuch_sync_dirty') === 'true';
+      let needHealPush = false;
+      if (this._isVaultCurrentlyUnlocked()) {
+        const currentVault = await this.exportCurrentVaultData();
+        const currentHash = await this.sha256Hex(JSON.stringify(currentVault.appState || currentVault));
+        const brokersMissingCurrent = reachable.filter(r => brokerLatestHash.get(r.url) !== currentHash).length;
+
+        if (isDirty || (allSnapshots.length === 0 && isInitialLogin) || (appliedCount > 0 && !appliedForceOverwrite) || (brokersMissingCurrent > 0 && (allSnapshots.length > 0 || isInitialLogin))) {
+          needHealPush = true;
+        }
+      }
+
+      if (needHealPush && !options.skipHealPush) {
+        await this.pushAccountState(null, { silent: true, bypassLock: true });
+      }
+
+      if (typeof updateSyncConnectedUI === 'function') updateSyncConnectedUI();
+
+      if (appliedCount > 0) {
+        const msg = appliedForceOverwrite
+          ? `✅ Neuesten Master-Stand von ${lastSenderName} geladen (Stand: ${timeStr})!`
+          : `✅ Neueste Daten (${appliedCount} Aktualisierung${appliedCount > 1 ? 'en' : ''} von ${lastSenderName}) automatisch übernommen (${timeStr})!`;
+        if (onStatusUpdate) onStatusUpdate('success', msg);
+        if (typeof announceNVDA === 'function') announceNVDA(msg, true);
+        if (typeof window !== 'undefined' && window.navigator && window.navigator.vibrate) {
+          try { window.navigator.vibrate([40, 30, 50]); } catch (e) {}
+        }
+      } else if (!silent) {
+        const msg = allSnapshots.length === 0
+          ? (localUnlocked
+              ? `✅ Sync-Konto „${account.displayUsername}“ verbunden! Deine Daten wurden verschlüsselt hinterlegt (${reachable.length}/${brokerResults.length} Server).`
+              : `✅ Sync-Konto „${account.displayUsername}“ verbunden. Noch keine Cloud-Daten vorhanden – entsperre deinen Tresor zum Hochladen.`)
+          : `✅ Alles auf dem neuesten Stand! (${reachable.length}/${brokerResults.length} Server geprüft um ${timeStr})`;
+        if (onStatusUpdate) onStatusUpdate('success', msg);
+        if (typeof announceNVDA === 'function') announceNVDA(msg, true);
+      }
+
+      return { ok: true, applied: appliedCount, found: allSnapshots.length, reachableBrokers: reachable.length };
+    } catch (err) {
+      console.warn('[SyncEngine] pullAccountLatest error:', err);
+      if (!silent && onStatusUpdate) onStatusUpdate('error', '⚠️ Fehler beim Abrufen: ' + err.message);
+      return { ok: false, applied: 0, found: 0, error: err.message };
+    } finally {
+      this.isAccountSyncing = false;
+    }
+  },
+
+  async loginSyncAccount(username, password, onStatusUpdate = null, options = {}) {
+    if (onStatusUpdate) onStatusUpdate('connecting', '🔐 Berechne sicheren Zero-Knowledge-Schlüssel aus Benutzername & Passwort...');
+    const creds = await this.deriveAccountCredentials(username, password);
+    creds.customServerUrl = (options.customServerUrl || '').trim();
+    const saved = this.saveSyncAccount(creds);
+
+    // Bestehenden Konto-Listener neu starten
+    this.stopAccountListener();
+
+    // Sofort neuesten Stand aus der Cloud abrufen (funktioniert auch wenn alle anderen Geräte AUS sind!)
+    const pullRes = await this.pullAccountLatest(onStatusUpdate, {
+      isInitialLogin: true,
+      forcePull: true,
+      silent: false
+    });
+
+    // Live-Benachrichtigungen für Echtzeit-Sync bei gleichzeitig geöffneten Geräten starten
+    this.startAccountListener();
+
+    if (typeof updateSyncConnectedUI === 'function') updateSyncConnectedUI();
+    return { account: saved, pullResult: pullRes };
+  },
+
+  logoutSyncAccount() {
+    this.stopAccountListener();
+    this.removePersistentItem('haushaltsbuch_sync_account');
+    this.removePersistentItem('haushaltsbuch_sync_account_devices');
+    this.removePersistentItem('haushaltsbuch_sync_v3_seen');
+    this.removePersistentItem('haushaltsbuch_sync_dirty');
+    this.removePersistentItem('haushaltsbuch_sync_last_hash');
+    this.removePersistentItem('haushaltsbuch_sync_account_last_sync');
+    this.lastServerStatus = '';
+    if (typeof window !== 'undefined' && window.__PAIRED_DEVICE__) {
+      delete window.__PAIRED_DEVICE__.syncAccount;
+      delete window.__PAIRED_DEVICE__.accountDevices;
+    }
+    this._persistPairingToDisk(this.getPairedDevices());
+    if (typeof updateSyncConnectedUI === 'function') updateSyncConnectedUI();
+  },
+
+  async syncAccountNow(onStatusUpdate = null, options = {}) {
+    if (!this.hasSyncAccount()) return { ok: false, reason: 'no_account' };
+    const silent = Boolean(options.silent);
+    const pullRes = await this.pullAccountLatest(onStatusUpdate, {
+      silent: silent,
+      forcePull: Boolean(options.forcePull),
+      skipHealPush: true
+    });
+    if (this._isVaultCurrentlyUnlocked()) {
+      const pushRes = await this.pushAccountState(silent ? null : onStatusUpdate, {
+        silent: silent,
+        forceOverwrite: Boolean(options.forceOverwrite)
+      });
+      return { ok: Boolean(pullRes.ok || pushRes.ok), pullRes, pushRes };
+    }
+    return { ok: Boolean(pullRes.ok), pullRes };
+  },
+
+  startAccountListener() {
+    const account = this.getSyncAccount();
+    if (!account) return;
+    if (this.accountNotifyClient && this.accountNotifyClient.connected) return;
+
+    const baseTopic = this.getAccountBaseTopic(account.channelId);
+    const myDeviceId = this.getDeviceId();
+
+    try {
+      if (this.accountNotifyClient) {
+        this.accountNotifyClient.close();
+      }
+      const client = new MiniMqttClient(this.BROKERS);
+      this.accountNotifyClient = client;
+      client.connect('acc_live_' + myDeviceId.slice(-6) + '_' + Math.random().toString(36).substring(2, 6), 4500)
+        .then(() => {
+          client.subscribe(`${baseTopic}/notify`, async (topic, msgStr) => {
+            try {
+              const payload = JSON.parse(msgStr);
+              if (!payload || !payload.ct) return;
+              const dec = await this.decrypt(payload, account.syncSecret);
+              if (dec && dec.type === 'ACCOUNT_NOTIFY' && dec.senderId && dec.senderId !== myDeviceId) {
+                setTimeout(() => {
+                  this.pullAccountLatest(null, { silent: true }).catch(() => {});
+                }, 350);
+              }
+            } catch (e) {}
+          });
+        })
+        .catch(() => {});
+    } catch (e) {}
+  },
+
+  stopAccountListener() {
+    if (this.accountNotifyClient) {
+      try { this.accountNotifyClient.close(); } catch (e) {}
+      this.accountNotifyClient = null;
+    }
   },
 
   // 5. GERÄT / RECEIVER: AUF SYNCHRONISATION LAUSCHEN (HANDY, LAPTOP & PC)
@@ -1416,15 +2467,30 @@ const SyncEngine = {
     if (typeof announceNVDA === 'function') announceNVDA(msg, true);
   },
 
-  // 6b. ASYNCHRONES E2E-POSTFACH: DATEN IM BRIEFKASTEN HINTERLEGEN (RETAINED FÜR ALLE GRUPPEN-GERÄTE)
+  // 6b. ASYNCHRONES E2E-POSTFACH: DATEN IM BRIEFKASTEN HINTERLEGEN (RETAINED FÜR ALLE GRUPPEN-GERÄTE + SYNC-KONTO v3)
   async postToMailbox(onStatusUpdate, forceOverwrite = false) {
-    const allCodes = this.getAllActivePairingCodes();
-    if (!allCodes || allCodes.length === 0) {
-      if (onStatusUpdate) onStatusUpdate('error', '⚠️ Noch kein Kopplungscode vorhanden.');
+    let accountOk = false;
+    if (this.hasSyncAccount()) {
+      const accRes = await this.pushAccountState(onStatusUpdate, {
+        forceOverwrite: Boolean(forceOverwrite),
+        silent: !onStatusUpdate
+      });
+      accountOk = Boolean(accRes && accRes.ok);
+    }
+
+    const legacyPaired = this.getPairedDevices();
+    if (!legacyPaired || legacyPaired.length === 0) {
+      if (this.hasSyncAccount()) return accountOk;
+      if (onStatusUpdate) onStatusUpdate('error', '⚠️ Noch kein Sync-Konto oder Kopplungscode vorhanden.');
       return false;
     }
 
-    if (this.isPostingMailbox) return false;
+    const allCodes = this.getAllActivePairingCodes();
+    if (!allCodes || allCodes.length === 0) {
+      return accountOk;
+    }
+
+    if (this.isPostingMailbox) return accountOk;
     this.isPostingMailbox = true;
 
     try {
@@ -1439,6 +2505,7 @@ const SyncEngine = {
         mode: forceOverwrite ? 'FORCE_OVERWRITE' : 'MERGE',
         forceOverwrite: Boolean(forceOverwrite),
         timestamp: timestamp,
+        senderId: this.getDeviceId(),
         sender: myDevice,
         peers: this.getExportablePeers(primaryCode),
         vault: vaultData
@@ -1462,14 +2529,19 @@ const SyncEngine = {
         if (!baseTopic || !devTopic) continue;
         const encrypted = await this.encrypt(envelope, code);
         const payloadStr = JSON.stringify(encrypted);
-        client.publish(devTopic, payloadStr, true); // retain = true (pro Gerät eigener Slot!)
-        client.publish(baseTopic, payloadStr, true); // retain = true (Basis-Slot)
+        try {
+          await client.publishQoS1(devTopic, payloadStr, true, 5000);
+          await client.publishQoS1(baseTopic, payloadStr, true, 5000);
+        } catch (pubErr) {
+          client.publish(devTopic, payloadStr, true);
+          client.publish(baseTopic, payloadStr, true);
+        }
       }
 
       if (needClose) {
         setTimeout(() => {
-          try { client.close(); } catch(e) {}
-        }, 1000);
+          try { client.close(); } catch (e) {}
+        }, 500);
       }
 
       const timeStr = new Date().toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' });
@@ -1477,20 +2549,22 @@ const SyncEngine = {
       localStorage.setItem('haushaltsbuch_mailbox_last_sync', timeStr);
 
       if (typeof updateSyncConnectedUI === 'function') updateSyncConnectedUI();
-      const statusMsg = forceOverwrite
-        ? `📬 Master-Stand versiegelt im Postfach hinterlegt (Stand: ${timeStr})! Alle gekoppelten Geräte übernehmen 1:1.`
-        : `📬 Daten versiegelt für alle gekoppelten Geräte im Postfach hinterlegt (Stand: ${timeStr})!`;
-      if (onStatusUpdate) onStatusUpdate('success', statusMsg);
-      if (typeof announceNVDA === 'function') {
-        announceNVDA(forceOverwrite
-          ? 'Master-Finanzdaten erfolgreich im Postfach hinterlegt. Alle gekoppelten Geräte übernehmen diesen Stand zu 100%!'
-          : 'Finanzdaten erfolgreich im verschlüsselten Multi-Geräte-Postfach hinterlegt!', true);
+      if (!this.hasSyncAccount()) {
+        const statusMsg = forceOverwrite
+          ? `📬 Master-Stand versiegelt im Postfach hinterlegt (Stand: ${timeStr})! Alle gekoppelten Geräte übernehmen 1:1.`
+          : `📬 Daten versiegelt für alle gekoppelten Geräte im Postfach hinterlegt (Stand: ${timeStr})!`;
+        if (onStatusUpdate) onStatusUpdate('success', statusMsg);
+        if (typeof announceNVDA === 'function') {
+          announceNVDA(forceOverwrite
+            ? 'Master-Finanzdaten erfolgreich im Postfach hinterlegt. Alle gekoppelten Geräte übernehmen diesen Stand zu 100%!'
+            : 'Finanzdaten erfolgreich im verschlüsselten Multi-Geräte-Postfach hinterlegt!', true);
+        }
       }
       return true;
     } catch (err) {
       console.warn('[SyncEngine] postToMailbox error:', err);
-      if (onStatusUpdate) onStatusUpdate('error', '⚠️ Postfach-Aktualisierung: ' + err.message);
-      return false;
+      if (!this.hasSyncAccount() && onStatusUpdate) onStatusUpdate('error', '⚠️ Postfach-Aktualisierung: ' + err.message);
+      return accountOk;
     } finally {
       this.isPostingMailbox = false;
     }
@@ -1499,25 +2573,51 @@ const SyncEngine = {
   scheduleMailboxPush(forceOverwrite = false) {
     if (this.isImporting) return; // Nicht während eines laufenden Imports zurückfeuern
     if (!this.isPaired()) return;
+    if (this.hasSyncAccount()) {
+      this.setPersistentItem('haushaltsbuch_sync_dirty', 'true');
+    }
     clearTimeout(this.mailboxPushTimer);
     this.mailboxPushTimer = setTimeout(() => {
       this.postToMailbox(null, forceOverwrite).catch(() => {});
-    }, 800);
+    }, 600);
   },
 
   // 6c. ASYNCHRONES E2E-POSTFACH: BRIEFKASTEN PRÜFEN & NEUE DATEN VON ALLEN GERÄTEN ABHOLEN
   async checkMailbox(onStatusUpdate, isManual = false) {
-    const allCodes = this.getAllActivePairingCodes();
-    if (!allCodes || allCodes.length === 0) {
-      if (onStatusUpdate) onStatusUpdate('error', '⚠️ Noch kein Kopplungscode vorhanden.');
+    let accountHandled = false;
+    if (this.hasSyncAccount()) {
+      const now = Date.now();
+      // Bei automatischen Hintergrund-Checks Cooldown von 8s einhalten
+      if (isManual || (now - (this.lastAutoPullAt || 0)) >= 8000 || this.getPersistentItem('haushaltsbuch_sync_dirty') === 'true') {
+        const pullRes = await this.pullAccountLatest(onStatusUpdate, {
+          silent: !isManual,
+          forcePull: isManual
+        });
+        accountHandled = Boolean(pullRes && pullRes.ok);
+      } else {
+        accountHandled = true;
+      }
+    }
+
+    const legacyPaired = this.getPairedDevices();
+    if (!legacyPaired || legacyPaired.length === 0) {
+      if (this.hasSyncAccount()) return accountHandled;
+      if (onStatusUpdate) onStatusUpdate('error', '⚠️ Noch kein Sync-Konto oder Kopplungscode vorhanden.');
       return false;
     }
 
-    if (this.isCheckingMailbox) return false;
+    const allCodes = this.getAllActivePairingCodes();
+    if (!allCodes || allCodes.length === 0) {
+      return accountHandled;
+    }
+
+    if (this.isCheckingMailbox) return accountHandled;
     this.isCheckingMailbox = true;
 
     try {
-      if (onStatusUpdate) onStatusUpdate('connecting', '📬 Prüfe verschlüsseltes Postfach auf neue Daten von allen Geräten...');
+      if (!this.hasSyncAccount() && onStatusUpdate) {
+        onStatusUpdate('connecting', '📬 Prüfe verschlüsseltes Postfach auf neue Daten von allen Geräten...');
+      }
 
       let client = this.mqttClient;
       if (!client || !client.connected) {
@@ -1527,11 +2627,11 @@ const SyncEngine = {
       }
 
       let updateFound = false;
-      await this._subscribeAllActiveMailboxes(client, onStatusUpdate, () => {
+      await this._subscribeAllActiveMailboxes(client, this.hasSyncAccount() ? null : onStatusUpdate, () => {
         updateFound = true;
       });
 
-      if (isManual) {
+      if (isManual && !this.hasSyncAccount()) {
         if (typeof announceNVDA === 'function') {
           announceNVDA('Postfach wird auf neue Daten geprüft...', true);
         }
@@ -1546,8 +2646,8 @@ const SyncEngine = {
       return true;
     } catch (err) {
       console.warn('[SyncEngine] checkMailbox error:', err);
-      if (onStatusUpdate) onStatusUpdate('error', '⚠️ Postfach nicht erreichbar: ' + err.message);
-      return false;
+      if (!this.hasSyncAccount() && onStatusUpdate) onStatusUpdate('error', '⚠️ Postfach nicht erreichbar: ' + err.message);
+      return accountHandled;
     } finally {
       this.isCheckingMailbox = false;
     }
@@ -1560,6 +2660,7 @@ const SyncEngine = {
       return;
     }
     const myDevice = this.getDeviceName();
+    const myDeviceId = this.getDeviceId();
     const timeStr = new Date(update.timestamp || Date.now()).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' });
     const dateStr = new Date(update.timestamp || Date.now()).toLocaleDateString('de-DE');
     const fullTimeStr = `${dateStr} um ${timeStr}`;
@@ -1572,13 +2673,13 @@ const SyncEngine = {
       this.registerIncomingPeerAndGroup(null, activeCode, update.peers, fullTimeStr);
     }
 
-    if (update.sender === myDevice) {
+    if (update.senderId ? (update.senderId === myDeviceId) : (update.sender === myDevice)) {
       if (typeof updateSyncConnectedUI === 'function') updateSyncConnectedUI();
       return; // Eigenes Datenpaket nicht erneut importieren
     }
 
     // Zeitstempel pro Absender-Gerät prüfen, damit Laptop, PC und Handy sich niemals gegenseitig durch Uhrzeit-Abweichungen blockieren!
-    const cleanSenderKey = 'haushaltsbuch_last_received_mailbox_ts_' + String(update.sender || 'default').replace(/[^a-zA-Z0-9_-]/g, '_');
+    const cleanSenderKey = 'haushaltsbuch_last_received_mailbox_ts_' + String(update.senderId || update.sender || 'default').replace(/[^a-zA-Z0-9_-]/g, '_');
     const lastSenderTs = Number(localStorage.getItem(cleanSenderKey) || 0);
     if (update.timestamp && update.timestamp <= lastSenderTs) {
       if (typeof updateSyncConnectedUI === 'function') updateSyncConnectedUI();
@@ -1612,35 +2713,27 @@ const SyncEngine = {
       announceNVDA(succMsg, true);
     }
     if (window.navigator && window.navigator.vibrate) {
-      try { window.navigator.vibrate([40, 30, 40]); } catch(e) {}
+      try { window.navigator.vibrate([40, 30, 40]); } catch (e) {}
     }
   },
 
   startMailboxListener() {
     if (!this.isPaired()) return;
+    if (this.hasSyncAccount()) {
+      this.startAccountListener();
+    }
     if (this.mailboxListenerActive && this.mqttClient && this.mqttClient.connected) return;
     this.mailboxListenerActive = true;
     this.checkMailbox(null, false).catch(() => {});
   },
 
-  // 7. TRESORDATEN EXPORTIEREN
+  // 7. TRESORDATEN EXPORTIEREN (Kompakt ohne 2x-Duplizierung, alle 16 appState-Felder)
   async exportCurrentVaultData() {
     if (typeof appState !== 'undefined' && appState !== null) {
       return {
         exportedAt: Date.now(),
-        appState: JSON.parse(JSON.stringify(appState)),
-        transactions: appState.transactions || [],
-        accounts: appState.accounts || [],
-        wishlist: appState.wishlist || [],
-        recurring: appState.recurring || [],
-        savingPots: appState.savingPots || [],
-        shoppingList: appState.shoppingList || [],
-        peerLoans: appState.peerLoans || [],
-        budgets: appState.budgets || {},
-        customCategories: appState.customCategories || {},
-        securitySettings: appState.securitySettings || {},
-        securityAudit: appState.securityAudit || {},
-        deletedEntities: appState.deletedEntities || {}
+        schemaVersion: 3,
+        appState: JSON.parse(JSON.stringify(appState))
       };
     }
 
@@ -1780,22 +2873,33 @@ const SyncEngine = {
         const pinInputEl = document.getElementById('pin-input');
         const chosenPin = (knownPin) ? knownPin : ((pinInputEl && pinInputEl.value.trim()) ? pinInputEl.value.trim() : '1234');
 
+        const incomingUserSettings = (incoming.userSettings && typeof incoming.userSettings === 'object')
+          ? JSON.parse(JSON.stringify(incoming.userSettings))
+          : {};
+        delete incomingUserSettings.deviceName; // Jedes Gerät behält seinen eigenen Namen
+
         const newAppState = {
-          accounts: (incoming.accounts && incoming.accounts.length) ? incoming.accounts : [
-            { id: 'bank', name: 'Girokonto (Bank)', type: 'giro', initialBalance: 0, isDefault: true },
-            { id: 'cash', name: 'Bargeld (Geldbeutel)', type: 'cash', initialBalance: 0, isDefault: false },
-            { id: 'savings', name: 'Tagesgeld / Sparkonto', type: 'savings', initialBalance: 0, isDefault: false },
-            { id: 'paypal', name: 'PayPal Guthaben', type: 'paypal', initialBalance: 0, isDefault: false }
+          accounts: (incoming.accounts && incoming.accounts.length) ? JSON.parse(JSON.stringify(incoming.accounts)) : [
+            { id: 'bank', name: 'Girokonto (Bank)', type: 'giro', initialBalance: 0, isDefault: true, updatedAt: 1 },
+            { id: 'cash', name: 'Bargeld (Geldbeutel)', type: 'cash', initialBalance: 0, isDefault: false, updatedAt: 1 },
+            { id: 'savings', name: 'Tagesgeld / Sparkonto', type: 'savings', initialBalance: 0, isDefault: false, updatedAt: 1 },
+            { id: 'paypal', name: 'PayPal Guthaben', type: 'paypal', initialBalance: 0, isDefault: false, updatedAt: 1 }
           ],
-          initialBalances: incoming.initialBalances || { bank: 0, paypal: 0, savings: 0, cash: 0 },
-          transactions: incoming.transactions || incomingData.transactions || [],
-          recurring: incoming.recurring || incomingData.recurring || [],
-          shoppingList: incoming.shoppingList || incomingData.shoppingList || [],
-          peerLoans: incoming.peerLoans || incomingData.peerLoans || [],
-          budgets: incoming.budgets || {},
-          customCategories: incoming.customCategories || { exp: {}, inc: {}, trf: {} },
-          wishlist: incoming.wishlist || incomingData.wishlist || [],
-          deletedEntities: incoming.deletedEntities || {}
+          initialBalances: incoming.initialBalances ? JSON.parse(JSON.stringify(incoming.initialBalances)) : { bank: 0, paypal: 0, savings: 0, cash: 0 },
+          transactions: JSON.parse(JSON.stringify(incoming.transactions || incomingData.transactions || [])),
+          recurring: JSON.parse(JSON.stringify(incoming.recurring || incomingData.recurring || [])),
+          savingPots: JSON.parse(JSON.stringify(incoming.savingPots || incomingData.savingPots || [])),
+          shoppingList: JSON.parse(JSON.stringify(incoming.shoppingList || incomingData.shoppingList || [])),
+          peerLoans: JSON.parse(JSON.stringify(incoming.peerLoans || incomingData.peerLoans || [])),
+          budgets: incoming.budgets ? JSON.parse(JSON.stringify(incoming.budgets)) : {},
+          customCategories: incoming.customCategories ? JSON.parse(JSON.stringify(incoming.customCategories)) : { exp: {}, inc: {}, trf: {} },
+          categoryRules: Array.isArray(incoming.categoryRules) ? JSON.parse(JSON.stringify(incoming.categoryRules)) : [],
+          onlineBanking: (incoming.onlineBanking && typeof incoming.onlineBanking === 'object') ? JSON.parse(JSON.stringify(incoming.onlineBanking)) : {},
+          userSettings: incomingUserSettings,
+          securitySettings: (incoming.securitySettings && typeof incoming.securitySettings === 'object') ? JSON.parse(JSON.stringify(incoming.securitySettings)) : undefined,
+          securityAudit: (incoming.securityAudit && typeof incoming.securityAudit === 'object') ? JSON.parse(JSON.stringify(incoming.securityAudit)) : undefined,
+          wishlist: JSON.parse(JSON.stringify(incoming.wishlist || incomingData.wishlist || [])),
+          deletedEntities: incoming.deletedEntities ? JSON.parse(JSON.stringify(incoming.deletedEntities)) : {}
         };
 
         if (typeof deriveKey === 'function' && typeof arrayBufferToBase64 === 'function') {
@@ -1816,7 +2920,7 @@ const SyncEngine = {
           if (localStorage.getItem('haushaltsbuch_bio_enabled') === 'true') {
             try {
               localStorage.setItem('haushaltsbuch_bio_token', btoa(encodeURIComponent(chosenPin)));
-            } catch(e) {}
+            } catch (e) {}
           }
 
           if (typeof unlockApp === 'function') {
@@ -1829,7 +2933,7 @@ const SyncEngine = {
           if (onStatusUpdate) onStatusUpdate('success', '🎉 ' + msg);
 
           if (!pinInputEl || !pinInputEl.value.trim()) {
-            const successNotice = `🎉 Synchronisation erfolgreich! ${txCount} Buchungen vom Computer geladen. Deine Start-PIN lautet ${chosenPin}.`;
+            const successNotice = `🎉 Synchronisation erfolgreich! ${txCount} Buchungen geladen. Deine Start-PIN lautet ${chosenPin}.`;
             if (typeof announceNVDA === 'function') announceNVDA(successNotice, true);
             const banner = document.getElementById('lock-sync-status');
             if (banner) {
@@ -1856,6 +2960,8 @@ const SyncEngine = {
       appState = {};
     }
 
+    const prevLocalDevName = (appState.userSettings && appState.userSettings.deviceName) ? appState.userSettings.deviceName : null;
+
     // 1:1 Kopie aller Datenbereiche
     appState.accounts = Array.isArray(incoming.accounts) ? JSON.parse(JSON.stringify(incoming.accounts)) : (appState.accounts || []);
     appState.initialBalances = incoming.initialBalances ? JSON.parse(JSON.stringify(incoming.initialBalances)) : {};
@@ -1869,6 +2975,20 @@ const SyncEngine = {
     appState.customCategories = incoming.customCategories ? JSON.parse(JSON.stringify(incoming.customCategories)) : { exp: {}, inc: {}, trf: {} };
     appState.deletedEntities = incoming.deletedEntities ? JSON.parse(JSON.stringify(incoming.deletedEntities)) : {};
 
+    if (Array.isArray(incoming.categoryRules)) {
+      appState.categoryRules = JSON.parse(JSON.stringify(incoming.categoryRules));
+    }
+    if (incoming.onlineBanking && typeof incoming.onlineBanking === 'object') {
+      appState.onlineBanking = JSON.parse(JSON.stringify(incoming.onlineBanking));
+    }
+    if (incoming.userSettings && typeof incoming.userSettings === 'object') {
+      appState.userSettings = JSON.parse(JSON.stringify(incoming.userSettings));
+      if (prevLocalDevName) {
+        appState.userSettings.deviceName = prevLocalDevName;
+      } else {
+        delete appState.userSettings.deviceName;
+      }
+    }
     if (incoming.securitySettings) {
       appState.securitySettings = JSON.parse(JSON.stringify(incoming.securitySettings));
     }
@@ -2151,6 +3271,43 @@ const SyncEngine = {
           appState.securityAudit.lastUnlockTime = incoming.securityAudit.lastUnlockTime;
         }
       }
+    }
+
+    // 13. Auto-Kategorisierungs-Regeln (categoryRules)
+    if (Array.isArray(incoming.categoryRules) && incoming.categoryRules.length > 0) {
+      if (!Array.isArray(appState.categoryRules)) appState.categoryRules = [];
+      const existingRuleKeys = new Set(appState.categoryRules.map(r => r && r.id ? String(r.id) : `${(r && r.keyword || '').toLowerCase()}::${r && r.type || ''}`));
+      for (const rule of incoming.categoryRules) {
+        if (!rule) continue;
+        const rk = rule.id ? String(rule.id) : `${(rule.keyword || '').toLowerCase()}::${rule.type || ''}`;
+        if (!existingRuleKeys.has(rk)) {
+          appState.categoryRules.push(JSON.parse(JSON.stringify(rule)));
+          existingRuleKeys.add(rk);
+        }
+      }
+    }
+
+    // 14. Online-Banking-Konfiguration (ohne lokale Daten zu löschen)
+    if (incoming.onlineBanking && typeof incoming.onlineBanking === 'object') {
+      if (!appState.onlineBanking || typeof appState.onlineBanking !== 'object') appState.onlineBanking = {};
+      Object.keys(incoming.onlineBanking).forEach(k => {
+        if (incoming.onlineBanking[k] && typeof incoming.onlineBanking[k] === 'object') {
+          appState.onlineBanking[k] = Object.assign({}, appState.onlineBanking[k] || {}, JSON.parse(JSON.stringify(incoming.onlineBanking[k])));
+        }
+      });
+    }
+
+    // 15. Benutzereinstellungen (Sprache, Währung, Theme — lokalen Gerätenamen immer behalten!)
+    if (incoming.userSettings && typeof incoming.userSettings === 'object') {
+      if (!appState.userSettings || typeof appState.userSettings !== 'object') appState.userSettings = {};
+      const localDevName = appState.userSettings.deviceName;
+      Object.keys(incoming.userSettings).forEach(k => {
+        if (k === 'deviceName') return;
+        if (incoming.userSettings[k] !== undefined) {
+          appState.userSettings[k] = incoming.userSettings[k];
+        }
+      });
+      if (localDevName) appState.userSettings.deviceName = localDevName;
     }
   },
 

@@ -1039,4 +1039,64 @@ body.theme-dark .shopping-badge-price {
   border-color: #7B1FA2;
 }
 
+/* ==========================================================================
+   SYNC-KONTO (BENUTZERNAME & PASSWORT) — DARK & HIGH-CONTRAST THEMES
+   ========================================================================== */
+body.theme-dark .sync-account-card {
+  background: #0f172a !important;
+  border-color: #38bdf8 !important;
+  color: #f1f5f9 !important;
+}
 
+body.theme-dark .sync-account-card h3,
+body.theme-dark .sync-account-card p,
+body.theme-dark .sync-account-card summary {
+  color: #e0f2fe !important;
+}
+
+body.theme-dark .sync-account-inner {
+  background: #1e293b !important;
+  border-color: #475569 !important;
+  color: #f8fafc !important;
+}
+
+body.theme-dark .sync-account-inner div,
+body.theme-dark .sync-account-inner label,
+body.theme-dark .sync-account-inner span {
+  color: #e2e8f0 !important;
+}
+
+body.theme-dark .sync-account-inner input {
+  background: #0f172a !important;
+  color: #ffffff !important;
+  border-color: #64748b !important;
+}
+
+body.theme-dark #sync-account-fingerprint {
+  background: #064e3b !important;
+  color: #a7f3d0 !important;
+}
+
+body.theme-high-contrast .sync-account-card,
+body.theme-high-contrast .sync-account-inner {
+  background: #000000 !important;
+  border: 3px solid #FFFF00 !important;
+  color: #FFFF00 !important;
+}
+
+body.theme-high-contrast .sync-account-card h3,
+body.theme-high-contrast .sync-account-card p,
+body.theme-high-contrast .sync-account-card summary,
+body.theme-high-contrast .sync-account-inner div,
+body.theme-high-contrast .sync-account-inner label,
+body.theme-high-contrast .sync-account-inner span,
+body.theme-high-contrast #sync-account-fingerprint {
+  color: #FFFF00 !important;
+  background: #000000 !important;
+}
+
+body.theme-high-contrast .sync-account-inner input {
+  background: #000000 !important;
+  color: #FFFF00 !important;
+  border: 2px solid #FFFF00 !important;
+}
