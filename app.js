@@ -19831,7 +19831,7 @@ function testBankConnection() {
     feedback.style.display = 'block';
     feedback.style.background = '#E8F5E9';
     feedback.style.color = '#1B5E20';
-    feedback.innerHTML = `✅ <strong>Bankdaten gespeichert:</strong> Für deine Bank (${ft.blz || 'IBAN hinterlegt'}) ist FinTS 3.0 vorkonfiguriert. Aufgrund von 2FA/PhotoTAN kannst du Umsätze jederzeit per <strong>Kontoauszug (.csv) unten</strong> mit 1 Klick einlesen.`;
+    feedback.innerHTML = `✅ <strong>Bankdaten gespeichert:</strong> Für deine Bank (${escapeHTML(ft.blz) || 'IBAN hinterlegt'}) ist FinTS 3.0 vorkonfiguriert. Aufgrund von 2FA/PhotoTAN kannst du Umsätze jederzeit per <strong>Kontoauszug (.csv) unten</strong> mit 1 Klick einlesen.`;
   }
   if (statusBadge) {
     statusBadge.textContent = '🟢 FinTS Bereit';
