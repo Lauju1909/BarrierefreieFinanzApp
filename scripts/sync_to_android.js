@@ -12,18 +12,22 @@ if (!fs.existsSync(androidDir)) {
 // 1. Copy to www
 const wwwDir = path.join(androidDir, 'www');
 if (fs.existsSync(wwwDir)) {
-  fs.copyFileSync(path.join(srcDir, 'index.html'), path.join(wwwDir, 'index.html'));
-  fs.copyFileSync(path.join(srcDir, 'app.js'), path.join(wwwDir, 'app.js'));
-  fs.copyFileSync(path.join(srcDir, 'version.json'), path.join(wwwDir, 'version.json'));
-  console.log('✓ Synced index.html, app.js, version.json to www/');
+  for (const file of ['index.html', 'app.js', 'sync_engine.js', 'style.css', 'version.json']) {
+    if (fs.existsSync(path.join(srcDir, file))) {
+      fs.copyFileSync(path.join(srcDir, file), path.join(wwwDir, file));
+    }
+  }
+  console.log('✓ Synced index.html, app.js, sync_engine.js, style.css, version.json to www/');
 }
 
 // 2. Copy to assets/public if exists
 const assetsDir = path.join(androidDir, 'android', 'app', 'src', 'main', 'assets', 'public');
 if (fs.existsSync(assetsDir)) {
-  fs.copyFileSync(path.join(srcDir, 'index.html'), path.join(assetsDir, 'index.html'));
-  fs.copyFileSync(path.join(srcDir, 'app.js'), path.join(assetsDir, 'app.js'));
-  fs.copyFileSync(path.join(srcDir, 'version.json'), path.join(assetsDir, 'version.json'));
+  for (const file of ['index.html', 'app.js', 'sync_engine.js', 'style.css', 'version.json']) {
+    if (fs.existsSync(path.join(srcDir, file))) {
+      fs.copyFileSync(path.join(srcDir, file), path.join(assetsDir, file));
+    }
+  }
   console.log('✓ Synced to android/app/src/main/assets/public/');
 }
 

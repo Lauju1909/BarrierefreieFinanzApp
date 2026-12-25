@@ -45,6 +45,17 @@ class MiniMqttClient {
     this._rxBuffer = new Uint8Array(0);
     this._textEncoder = new TextEncoder();
     this._textDecoder = new TextDecoder();
+    this._awaitingPong = false;
+    this._lastPingSentAt = 0;
+    this._lastPongAt = 0;
+  }
+
+  isAlive() {
+    if (!this.connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    if (this._awaitingPong && this._lastPingSentAt > 0 && (Date.now() - this._lastPingSentAt) > 15000) {
+      return false;
+    }
+    return true;
   }
 
   _nextPacketId() {
@@ -204,6 +215,12 @@ class MiniMqttClient {
           pending.resolve(true);
         }
       }
+
+      // 13 = PINGRESP (Watchdog für eingeschlafene Android/WebView-Sockets)
+      else if (packetType === 13) {
+        this._awaitingPong = false;
+        this._lastPongAt = Date.now();
+      }
     }
   }
 
@@ -330,13 +347,25 @@ class MiniMqttClient {
 
   _startPing() {
     clearInterval(this.pingTimer);
+    this._awaitingPong = false;
+    this._lastPongAt = Date.now();
     this.pingTimer = setInterval(() => {
       if (this.connected && this.ws && this.ws.readyState === WebSocket.OPEN) {
+        // Wenn auf den vorherigen PINGREQ innerhalb von 20s kein PINGRESP kam -> Half-Open Socket (Android Standby) hart neu verbinden!
+        if (this._awaitingPong && this._lastPingSentAt > 0 && (Date.now() - this._lastPingSentAt) >= 18000) {
+          this._awaitingPong = false;
+          try { this.ws.close(); } catch (e) {}
+          return;
+        }
         try {
+          this._awaitingPong = true;
+          this._lastPingSentAt = Date.now();
           this.ws.send(new Uint8Array([0xc0, 0x00])); // PINGREQ
-        } catch (e) {}
+        } catch (e) {
+          try { this.ws.close(); } catch (_) {}
+        }
       }
-    }, 25000);
+    }, 20000);
   }
 
   _sendSubscribePacket(topic, qos = 1) {
@@ -465,21 +494,28 @@ const SyncEngine = {
   processedMessageIds: new Set(),
   mqttClient: null,
   accountNotifyClient: null,
+  accountNotifyClients: [],
   isImporting: false,
   mailboxPushTimer: null,
   isCheckingMailbox: false,
   isPostingMailbox: false,
   isAccountSyncing: false,
+  _pendingPushAfterBusy: false,
+  _pendingPushForceOverwrite: false,
+  _pendingPullAfterBusy: false,
+  _pendingPullForce: false,
+  _brokerCooldownUntil: {},
+  _livePullDebounceTimer: null,
   mailboxListenerActive: false,
   lastAutoPullAt: 0,
   lastServerStatus: '',
   CHUNK_THRESHOLD: 42000,
   CHUNK_SIZE: 36000,
 
-  // Ausfallsichere Multi-Broker-Liste über WebSockets (inkl. Port 443 für strenge Firewalls)
+  // Ausfallsichere Multi-Broker-Liste über WebSockets (HiveMQ zuerst: schnell & zuverlässige QoS-1-Retained-Speicherung)
   BROKERS: [
-    'wss://broker.emqx.io:8084/mqtt',
     'wss://broker.hivemq.com:8884/mqtt',
+    'wss://broker.emqx.io:8084/mqtt',
     'wss://test.mosquitto.org:8081',
     'wss://mqtt.eclipseprojects.io:443/mqtt'
   ],
@@ -1502,6 +1538,83 @@ const SyncEngine = {
     }
   },
 
+  // Kanonischer Hash der echten Finanzdaten (ohne gerätelokalen Namen / Unlock-Audit -> verhindert Ping-Pong zwischen PC & Handy!)
+  async _computeCanonicalStateHash(vaultOrAppState) {
+    if (!vaultOrAppState) return '';
+    const src = vaultOrAppState.appState || vaultOrAppState;
+    try {
+      const copy = JSON.parse(JSON.stringify(src));
+      if (copy && typeof copy === 'object') {
+        delete copy.securityAudit;
+        if (copy.userSettings && typeof copy.userSettings === 'object') {
+          delete copy.userSettings.deviceName;
+        }
+      }
+      return await this.sha256Hex(JSON.stringify(copy));
+    } catch (e) {
+      return await this.sha256Hex(JSON.stringify(src));
+    }
+  },
+
+  _getActiveBrokersForCall() {
+    const now = Date.now();
+    const healthy = this.BROKERS.filter(u => !this._brokerCooldownUntil[u] || this._brokerCooldownUntil[u] <= now);
+    return healthy.length > 0 ? healthy : this.BROKERS.slice();
+  },
+
+  _markBrokerHealth(url, ok) {
+    if (!url) return;
+    if (ok) {
+      delete this._brokerCooldownUntil[url];
+    } else {
+      // Toten/blockierten Broker kurz abkühlen (45s), damit jeder Push/Pull nicht 4,5s blockiert
+      this._brokerCooldownUntil[url] = Date.now() + 45000;
+    }
+  },
+
+  // Führt parallele Broker-Tasks aus: sobald mind. 1 Broker erfolgreich war, warten wir höchstens graceMs auf langsame/tote Broker
+  _runBrokerTasksWithFastQuorum(taskPromises, graceMs = 1600) {
+    if (!taskPromises || taskPromises.length === 0) return Promise.resolve([]);
+    return new Promise((resolve) => {
+      const results = new Array(taskPromises.length).fill(null);
+      let completedCount = 0;
+      let anySuccess = false;
+      let settled = false;
+      let graceTimer = null;
+
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(graceTimer);
+        resolve(results.map((r, i) => r || { url: this.BROKERS[i] || 'server', ok: false, error: 'timeout' }));
+      };
+
+      taskPromises.forEach((p, idx) => {
+        Promise.resolve(p).then((res) => {
+          results[idx] = res;
+          completedCount++;
+          if (res && res.ok) {
+            if (!anySuccess) {
+              anySuccess = true;
+              if (completedCount < taskPromises.length) {
+                graceTimer = setTimeout(finish, graceMs);
+              }
+            }
+          }
+          if (completedCount === taskPromises.length) {
+            finish();
+          }
+        }).catch((err) => {
+          results[idx] = { url: this.BROKERS[idx] || 'server', ok: false, error: err && err.message ? err.message : 'error' };
+          completedCount++;
+          if (completedCount === taskPromises.length) {
+            finish();
+          }
+        });
+      });
+    });
+  },
+
   async _publishPayloadWithChunking(client, baseTopic, slotTopic, payloadStr) {
     if (payloadStr.length <= this.CHUNK_THRESHOLD) {
       await client.publishQoS1(slotTopic, payloadStr, true, 7500);
@@ -1679,10 +1792,13 @@ const SyncEngine = {
     const baseTopic = this.getAccountBaseTopic(account.channelId);
 
     if (this.isPostingMailbox && !options.bypassLock) {
+      this._pendingPushAfterBusy = true;
+      this._pendingPushForceOverwrite = this._pendingPushForceOverwrite || forceOverwrite;
       this.setPersistentItem('haushaltsbuch_sync_dirty', 'true');
-      return { ok: false, reason: 'busy', confirmedBrokers: 0 };
+      return { ok: false, reason: 'busy', queued: true, confirmedBrokers: 0 };
     }
     this.isPostingMailbox = true;
+    let pushedSuccessfully = false;
 
     try {
       if (!silent && onStatusUpdate) {
@@ -1692,7 +1808,7 @@ const SyncEngine = {
       }
 
       const vaultData = await this.exportCurrentVaultData();
-      const stateHash = await this.sha256Hex(JSON.stringify(vaultData.appState || vaultData));
+      const stateHash = await this._computeCanonicalStateHash(vaultData);
       const revision = this._getNextRevision();
       const nowTs = Date.now();
 
@@ -1736,15 +1852,17 @@ const SyncEngine = {
       const metaStr = JSON.stringify(encMeta);
       const notifyStr = JSON.stringify(encNotify);
 
-      const tasks = this.BROKERS.map(url =>
+      const targetBrokers = this._getActiveBrokersForCall();
+      const tasks = targetBrokers.map(url =>
         this._pushToSingleBroker(url, baseTopic, myDeviceId, snapshotStr, metaStr, notifyStr)
-          .catch(err => ({ url, ok: false, error: err.message }))
+          .then(res => { this._markBrokerHealth(url, true); return res; })
+          .catch(err => { this._markBrokerHealth(url, false); return { url, ok: false, error: err.message }; })
       );
       if (account.customServerUrl) {
         tasks.push(this._pushToCustomServer(account, snapshotStr));
       }
 
-      const results = await Promise.all(tasks);
+      const results = await this._runBrokerTasksWithFastQuorum(tasks, 1600);
       const confirmed = results.filter(r => r && r.ok).length;
       const totalTargets = results.length;
 
@@ -1757,7 +1875,10 @@ const SyncEngine = {
         return { ok: false, confirmedBrokers: 0, totalTargets };
       }
 
-      this.removePersistentItem('haushaltsbuch_sync_dirty');
+      pushedSuccessfully = true;
+      if (!this._pendingPushAfterBusy) {
+        this.removePersistentItem('haushaltsbuch_sync_dirty');
+      }
       this._markSnapshotSeen(myDeviceId, nowTs, stateHash);
       this.setPersistentItem('haushaltsbuch_sync_last_hash', stateHash);
 
@@ -1785,6 +1906,17 @@ const SyncEngine = {
       return { ok: false, error: err.message, confirmedBrokers: 0 };
     } finally {
       this.isPostingMailbox = false;
+      // Falls während des laufenden Uploads neue Änderungen gespeichert wurden -> sofort nachschieben, damit NICHTS verloren geht!
+      if (this._pendingPushAfterBusy) {
+        const nextForce = this._pendingPushForceOverwrite;
+        this._pendingPushAfterBusy = false;
+        this._pendingPushForceOverwrite = false;
+        if (pushedSuccessfully && this._isVaultCurrentlyUnlocked()) {
+          setTimeout(() => {
+            this.pushAccountState(null, { silent: true, forceOverwrite: nextForce }).catch(() => {});
+          }, 250);
+        }
+      }
     }
   },
 
@@ -1795,7 +1927,9 @@ const SyncEngine = {
       return { ok: false, applied: 0, found: 0 };
     }
     if (this.isAccountSyncing && !options.bypassLock) {
-      return { ok: false, reason: 'busy', applied: 0, found: 0 };
+      this._pendingPullAfterBusy = true;
+      this._pendingPullForce = this._pendingPullForce || Boolean(options.forcePull);
+      return { ok: false, reason: 'busy', queued: true, applied: 0, found: 0 };
     }
     this.isAccountSyncing = true;
 
@@ -1810,15 +1944,17 @@ const SyncEngine = {
         onStatusUpdate('connecting', `☁️ Suche neuesten Stand für Konto „${account.displayUsername}“ auf allen Sync-Servern...`);
       }
 
-      const tasks = this.BROKERS.map(url =>
+      const targetBrokers = (isInitialLogin || forcePull) ? this.BROKERS.slice() : this._getActiveBrokersForCall();
+      const tasks = targetBrokers.map(url =>
         this._pullFromSingleBroker(url, baseTopic, myDeviceId)
-          .catch(err => ({ url, ok: false, error: err.message, rawByTopic: new Map() }))
+          .then(res => { this._markBrokerHealth(url, true); return res; })
+          .catch(err => { this._markBrokerHealth(url, false); return { url, ok: false, error: err.message, rawByTopic: new Map() }; })
       );
       if (account.customServerUrl) {
         tasks.push(this._pullFromCustomServer(account, baseTopic));
       }
 
-      const brokerResults = await Promise.all(tasks);
+      const brokerResults = await this._runBrokerTasksWithFastQuorum(tasks, 1800);
       const reachable = brokerResults.filter(r => r && r.ok);
 
       if (reachable.length === 0) {
@@ -1833,6 +1969,7 @@ const SyncEngine = {
       const seenMap = this._getSeenSnapshotsMap();
       const snapshotsByKey = new Map();
       const brokerLatestHash = new Map();
+      const brokersWithRetainedData = new Set();
 
       for (const item of resolvedPayloads) {
         try {
@@ -1840,6 +1977,7 @@ const SyncEngine = {
           if (!decrypted || !decrypted.type) continue;
 
           if (decrypted.type === 'ACCOUNT_DEVICE_META') {
+            brokersWithRetainedData.add(item.brokerUrl);
             this.recordAccountDevice({
               deviceId: decrypted.deviceId,
               name: decrypted.name,
@@ -1847,6 +1985,7 @@ const SyncEngine = {
               lastSeen: decrypted.lastSeen
             });
           } else if (decrypted.type === 'ACCOUNT_SNAPSHOT' && decrypted.vault) {
+            brokersWithRetainedData.add(item.brokerUrl);
             if (decrypted.senderId && decrypted.senderId !== myDeviceId) {
               this.recordAccountDevice({
                 deviceId: decrypted.senderId,
@@ -1855,10 +1994,12 @@ const SyncEngine = {
                 lastSeen: decrypted.timestamp
               });
             }
-            if (item.topic.endsWith('/latest') && decrypted.stateHash) {
-              brokerLatestHash.set(item.brokerUrl, decrypted.stateHash);
+            const snapCanonicalHash = await this._computeCanonicalStateHash(decrypted.vault);
+            decrypted._canonicalHash = snapCanonicalHash;
+            if (item.topic.endsWith('/latest') && snapCanonicalHash) {
+              brokerLatestHash.set(item.brokerUrl, snapCanonicalHash);
             }
-            const dedupKey = `${decrypted.senderId || decrypted.sender || 'unknown'}::${decrypted.stateHash || decrypted.timestamp}`;
+            const dedupKey = `${decrypted.senderId || decrypted.sender || 'unknown'}::${snapCanonicalHash || decrypted.stateHash || decrypted.timestamp}`;
             const prev = snapshotsByKey.get(dedupKey);
             if (!prev || (decrypted.timestamp || 0) > (prev.timestamp || 0)) {
               snapshotsByKey.set(dedupKey, decrypted);
@@ -1874,6 +2015,9 @@ const SyncEngine = {
 
       const hasLocalVault = this._hasLocalVaultData();
       const localUnlocked = this._isVaultCurrentlyUnlocked();
+      const localHashBefore = localUnlocked
+        ? await this._computeCanonicalStateHash(await this.exportCurrentVaultData())
+        : null;
 
       // Welche Snapshots müssen angewendet werden?
       const toApply = allSnapshots.filter(snap => {
@@ -1882,17 +2026,24 @@ const SyncEngine = {
         if (sid === myDeviceId && hasLocalVault) {
           return false;
         }
+        const effectiveHash = snap._canonicalHash || snap.stateHash || '';
+        // Bereits identischer Datenstand auf entsperrtem Gerät -> kein redundanter Import / Ping-Pong!
+        if (localUnlocked && localHashBefore && effectiveHash && effectiveHash === localHashBefore && !(snap.forceOverwrite || snap.mode === 'FORCE_OVERWRITE')) {
+          this._markSnapshotSeen(sid, snap.timestamp, effectiveHash);
+          return false;
+        }
         if (isInitialLogin || forcePull || !hasLocalVault) {
           return true;
         }
         const seen = seenMap[sid];
         if (!seen) return true;
-        if (snap.stateHash && seen.hash && snap.stateHash === seen.hash) return false;
+        if (effectiveHash && seen.hash && effectiveHash === seen.hash) return false;
         if (snap.timestamp && seen.ts && snap.timestamp <= seen.ts) return false;
         return true;
       });
 
       let appliedCount = 0;
+      let pendingCount = 0;
       let lastSenderName = '';
       let appliedForceOverwrite = false;
 
@@ -1910,11 +2061,16 @@ const SyncEngine = {
         for (let i = 0; i < orderedToApply.length; i++) {
           const snap = orderedToApply[i];
           const isForce = Boolean(i === 0 && (snap.forceOverwrite || snap.mode === 'FORCE_OVERWRITE'));
-          await this.importSyncedVaultData(snap.vault, silent ? null : onStatusUpdate, isForce);
-          this._markSnapshotSeen(snap.senderId || snap.sender || 'unknown', snap.timestamp, snap.stateHash);
-          appliedCount++;
+          const importRes = await this.importSyncedVaultData(snap.vault, silent ? null : onStatusUpdate, isForce);
           lastSenderName = snap.sender || 'Partnergerät';
-          if (isForce) appliedForceOverwrite = true;
+          if (importRes && importRes.pending) {
+            // WICHTIG: Niemals als „gesehen“ markieren, solange der Tresor gesperrt ist und der Stand nur in der Warteschlange liegt!
+            pendingCount++;
+          } else {
+            this._markSnapshotSeen(snap.senderId || snap.sender || 'unknown', snap.timestamp, snap._canonicalHash || snap.stateHash);
+            appliedCount++;
+            if (isForce) appliedForceOverwrite = true;
+          }
         }
       }
 
@@ -1927,19 +2083,33 @@ const SyncEngine = {
       this.lastAutoPullAt = nowTs;
       this.lastServerStatus = `${reachable.length}/${brokerResults.length} Sync-Server online (${timeStr})`;
 
-      // Self-Healing & Auto-Upload:
-      // 1. Lokale Offline-Änderungen noch offen (dirty)
-      // 2. Zwei Geräte wurden zusammengeführt -> neuen kombinierten Stand für alle hochladen
-      // 3. Mindestens ein erreichbarer Broker hat den neuesten Stand verloren (Neustart!) -> selbstheilend nachliefern
-      // 4. Erst-Login auf Gerät mit lokalen Daten, aber Cloud war noch leer -> sofort hochladen!
+      // Self-Healing & Auto-Upload (OHNE Ping-Pong-Schleife!):
+      // Nur hochladen, wenn:
+      // 1. Echte ungesendete lokale Änderungen existieren (isDirty)
+      // 2. Erst-Login auf Gerät mit lokalen Daten bei noch leerer Cloud
+      // 3. Merge mit fremdem Snapshot hat einen NEUEN kombinierten Stand erzeugt, der vom Cloud-Latest abweicht
+      // 4. Ein erreichbarer, retain-fähiger Broker hat unseren Stand verloren (Neustart!) und wir haben echte lokale Daten
       const isDirty = this.getPersistentItem('haushaltsbuch_sync_dirty') === 'true';
       let needHealPush = false;
-      if (this._isVaultCurrentlyUnlocked()) {
+      if (this._isVaultCurrentlyUnlocked() && pendingCount === 0) {
         const currentVault = await this.exportCurrentVaultData();
-        const currentHash = await this.sha256Hex(JSON.stringify(currentVault.appState || currentVault));
-        const brokersMissingCurrent = reachable.filter(r => brokerLatestHash.get(r.url) !== currentHash).length;
+        const currentHash = await this._computeCanonicalStateHash(currentVault);
+        const latestCloudHashes = Array.from(brokerLatestHash.values());
+        const cloudAlreadyHasExactHash = latestCloudHashes.length > 0 && latestCloudHashes.every(h => h === currentHash);
+        const retainedBrokersMissingCurrent = reachable.filter(r =>
+          brokersWithRetainedData.has(r.url) && brokerLatestHash.get(r.url) !== currentHash
+        ).length;
+        const allReachableMissingCurrent = reachable.filter(r => brokerLatestHash.get(r.url) !== currentHash).length;
 
-        if (isDirty || (allSnapshots.length === 0 && isInitialLogin) || (appliedCount > 0 && !appliedForceOverwrite) || (brokersMissingCurrent > 0 && (allSnapshots.length > 0 || isInitialLogin))) {
+        if (isDirty) {
+          needHealPush = true;
+        } else if (allSnapshots.length === 0 && isInitialLogin) {
+          needHealPush = true;
+        } else if (appliedCount > 0 && !appliedForceOverwrite && !cloudAlreadyHasExactHash) {
+          needHealPush = true;
+        } else if (brokersWithRetainedData.size > 0 && retainedBrokersMissingCurrent > 0 && (isInitialLogin || appliedCount > 0)) {
+          needHealPush = true;
+        } else if (brokersWithRetainedData.size > 0 && brokersWithRetainedData.size < reachable.length && isInitialLogin && allReachableMissingCurrent > 0 && !cloudAlreadyHasExactHash) {
           needHealPush = true;
         }
       }
@@ -1959,6 +2129,10 @@ const SyncEngine = {
         if (typeof window !== 'undefined' && window.navigator && window.navigator.vibrate) {
           try { window.navigator.vibrate([40, 30, 50]); } catch (e) {}
         }
+      } else if (pendingCount > 0) {
+        const msg = `🔑 Neue Daten von ${lastSenderName} empfangen! Bitte entsperre deinen Tresor mit Fingerabdruck oder PIN, um sie sofort zu übernehmen.`;
+        if (onStatusUpdate) onStatusUpdate('waiting_pin', msg);
+        if (typeof announceNVDA === 'function') announceNVDA(msg, true);
       } else if (!silent) {
         const msg = allSnapshots.length === 0
           ? (localUnlocked
@@ -1969,13 +2143,22 @@ const SyncEngine = {
         if (typeof announceNVDA === 'function') announceNVDA(msg, true);
       }
 
-      return { ok: true, applied: appliedCount, found: allSnapshots.length, reachableBrokers: reachable.length };
+      return { ok: true, applied: appliedCount, pending: pendingCount, found: allSnapshots.length, reachableBrokers: reachable.length };
     } catch (err) {
       console.warn('[SyncEngine] pullAccountLatest error:', err);
       if (!silent && onStatusUpdate) onStatusUpdate('error', '⚠️ Fehler beim Abrufen: ' + err.message);
-      return { ok: false, applied: 0, found: 0, error: err.message };
+      return { ok: false, applied: 0, pending: 0, found: 0, error: err.message };
     } finally {
       this.isAccountSyncing = false;
+      // Falls während des Pulls eine neue Live-Benachrichtigung eintraf -> sofort nachziehen!
+      if (this._pendingPullAfterBusy) {
+        const nextForce = this._pendingPullForce;
+        this._pendingPullAfterBusy = false;
+        this._pendingPullForce = false;
+        setTimeout(() => {
+          this.pullAccountLatest(null, { silent: true, forcePull: nextForce }).catch(() => {});
+        }, 250);
+      }
     }
   },
 
@@ -2037,40 +2220,85 @@ const SyncEngine = {
     return { ok: Boolean(pullRes.ok), pullRes };
   },
 
+  _triggerDebouncedLivePull() {
+    clearTimeout(this._livePullDebounceTimer);
+    this._livePullDebounceTimer = setTimeout(() => {
+      this.pullAccountLatest(null, { silent: true }).catch(() => {});
+    }, 300);
+  },
+
+  ensureAccountListenerAlive() {
+    if (!this.hasSyncAccount()) return;
+    const aliveCount = (this.accountNotifyClients || []).filter(c => c && typeof c.isAlive === 'function' && c.isAlive()).length;
+    if (aliveCount === 0) {
+      this.stopAccountListener();
+      this.startAccountListener();
+    }
+  },
+
   startAccountListener() {
     const account = this.getSyncAccount();
     if (!account) return;
-    if (this.accountNotifyClient && this.accountNotifyClient.connected) return;
+    const aliveCount = (this.accountNotifyClients || []).filter(c => c && typeof c.isAlive === 'function' && c.isAlive()).length;
+    if (aliveCount > 0) return;
 
     const baseTopic = this.getAccountBaseTopic(account.channelId);
     const myDeviceId = this.getDeviceId();
+    this.stopAccountListener();
 
-    try {
-      if (this.accountNotifyClient) {
-        this.accountNotifyClient.close();
-      }
-      const client = new MiniMqttClient(this.BROKERS);
-      this.accountNotifyClient = client;
-      client.connect('acc_live_' + myDeviceId.slice(-6) + '_' + Math.random().toString(36).substring(2, 6), 4500)
-        .then(() => {
-          client.subscribe(`${baseTopic}/notify`, async (topic, msgStr) => {
-            try {
-              const payload = JSON.parse(msgStr);
-              if (!payload || !payload.ct) return;
-              const dec = await this.decrypt(payload, account.syncSecret);
-              if (dec && dec.type === 'ACCOUNT_NOTIFY' && dec.senderId && dec.senderId !== myDeviceId) {
-                setTimeout(() => {
-                  this.pullAccountLatest(null, { silent: true }).catch(() => {});
-                }, 350);
-              }
-            } catch (e) {}
-          });
-        })
-        .catch(() => {});
-    } catch (e) {}
+    // Verbinde Live-Listener zu bis zu 2 Brokern (HiveMQ primär + EMQX Backup) und abonniere /notify UND /latest!
+    const liveUrls = this.BROKERS.slice(0, 2);
+    this.accountNotifyClients = [];
+
+    liveUrls.forEach((url, idx) => {
+      try {
+        const client = new MiniMqttClient([url]);
+        this.accountNotifyClients.push(client);
+        if (idx === 0) this.accountNotifyClient = client;
+
+        client.connect('acc_live_' + myDeviceId.slice(-6) + '_' + idx + '_' + Math.random().toString(36).substring(2, 5), 4500)
+          .then(() => {
+            client.subscribe(`${baseTopic}/notify`, async (topic, msgStr) => {
+              try {
+                const payload = JSON.parse(msgStr);
+                if (!payload || !payload.ct) return;
+                const dec = await this.decrypt(payload, account.syncSecret);
+                if (dec && dec.type === 'ACCOUNT_NOTIFY' && dec.senderId && dec.senderId !== myDeviceId) {
+                  this._triggerDebouncedLivePull();
+                }
+              } catch (e) {}
+            });
+            // Direkter Fallback: Auch wenn /notify auf einem Broker verpasst wurde, meldet /latest (non-retained Live-Update) sofort neue Snapshots
+            client.subscribe(`${baseTopic}/latest`, async (topic, msgStr, meta) => {
+              if (meta && meta.retain) return; // Initial-Retain wird durch pullAccountLatest geholt
+              try {
+                const payload = JSON.parse(msgStr);
+                if (!payload) return;
+                if (payload.chunked) {
+                  this._triggerDebouncedLivePull();
+                  return;
+                }
+                if (!payload.ct) return;
+                const dec = await this.decrypt(payload, account.syncSecret);
+                if (dec && dec.type === 'ACCOUNT_SNAPSHOT' && dec.senderId && dec.senderId !== myDeviceId) {
+                  this._triggerDebouncedLivePull();
+                }
+              } catch (e) {}
+            });
+          })
+          .catch(() => {});
+      } catch (e) {}
+    });
   },
 
   stopAccountListener() {
+    clearTimeout(this._livePullDebounceTimer);
+    if (Array.isArray(this.accountNotifyClients)) {
+      for (const c of this.accountNotifyClients) {
+        try { if (c) c.close(); } catch (e) {}
+      }
+    }
+    this.accountNotifyClients = [];
     if (this.accountNotifyClient) {
       try { this.accountNotifyClient.close(); } catch (e) {}
       this.accountNotifyClient = null;
@@ -2586,9 +2814,10 @@ const SyncEngine = {
   async checkMailbox(onStatusUpdate, isManual = false) {
     let accountHandled = false;
     if (this.hasSyncAccount()) {
+      this.ensureAccountListenerAlive();
       const now = Date.now();
-      // Bei automatischen Hintergrund-Checks Cooldown von 8s einhalten
-      if (isManual || (now - (this.lastAutoPullAt || 0)) >= 8000 || this.getPersistentItem('haushaltsbuch_sync_dirty') === 'true') {
+      // Kurzer Cooldown von 2,5s bei automatischen Hintergrund-Checks, damit Handy beim App-Wechsel sofort aktualisiert
+      if (isManual || (now - (this.lastAutoPullAt || 0)) >= 2500 || this.getPersistentItem('haushaltsbuch_sync_dirty') === 'true') {
         const pullRes = await this.pullAccountLatest(onStatusUpdate, {
           silent: !isManual,
           forcePull: isManual
@@ -2749,9 +2978,90 @@ const SyncEngine = {
     };
   },
 
+  _refreshAllViewsAfterSync() {
+    try { if (typeof mergeCustomCategoriesIntoDB === 'function') mergeCustomCategoriesIntoDB(); } catch (e) {}
+    try { if (typeof populateCategoriesDropdowns === 'function') populateCategoriesDropdowns(); } catch (e) {}
+    try { if (typeof populateAllAccountDropdowns === 'function') populateAllAccountDropdowns(); } catch (e) {}
+    try { if (typeof populateBudgetCategoryDropdown === 'function') populateBudgetCategoryDropdown(); } catch (e) {}
+    try { if (typeof populateShoppingDropdowns === 'function') populateShoppingDropdowns(); } catch (e) {}
+    try { if (typeof populateWishlistAccountDropdown === 'function') populateWishlistAccountDropdown(); } catch (e) {}
+    // WICHTIG: updateOverview(true) mit force=true aufrufen, damit Übersicht auch aktualisiert wird, wenn Nutzer gerade im Sync-Reiter (Reiter 9) ist!
+    try { if (typeof updateOverview === 'function') updateOverview(true); } catch (e) {}
+    try { if (typeof renderAccountsViewList === 'function') renderAccountsViewList(); } catch (e) {}
+    try { if (typeof renderSettingsAccountsList === 'function') renderSettingsAccountsList(); } catch (e) {}
+    try { if (typeof renderOverviewCreditAccordion === 'function') renderOverviewCreditAccordion(); } catch (e) {}
+    try { if (typeof renderShoppingList === 'function') renderShoppingList(); } catch (e) {}
+    try { if (typeof renderShoppingCart === 'function') renderShoppingCart(); } catch (e) {}
+    try { if (typeof renderWishlist === 'function') renderWishlist(); } catch (e) {}
+    try { if (typeof renderSavingPotsList === 'function') renderSavingPotsList(); } catch (e) {}
+    try { if (typeof renderOverviewPeerLoans === 'function') renderOverviewPeerLoans(); } catch (e) {}
+    try { if (typeof renderPeerLoans === 'function') renderPeerLoans(); } catch (e) {}
+    try { if (typeof renderSettingsRecurringList === 'function') renderSettingsRecurringList(); } catch (e) {}
+    try { if (typeof renderSettingsInstallmentsList === 'function') renderSettingsInstallmentsList(); } catch (e) {}
+    try { if (typeof renderBudgetsList === 'function') renderBudgetsList(); } catch (e) {}
+    try { if (typeof renderCategoryRulesList === 'function') renderCategoryRulesList(); } catch (e) {}
+    try { if (typeof renderFinanceCalendar === 'function') renderFinanceCalendar(); } catch (e) {}
+    try { if (typeof renderContractRadar === 'function') renderContractRadar(); } catch (e) {}
+    try { if (typeof renderMonthlyForecast === 'function') renderMonthlyForecast(); } catch (e) {}
+    try { if (typeof renderTaxReport === 'function') renderTaxReport(); } catch (e) {}
+    try { if (typeof updateSyncConnectedUI === 'function') updateSyncConnectedUI(); } catch (e) {}
+  },
+
+  getPendingSyncQueue() {
+    const queue = [];
+    try {
+      if (typeof window !== 'undefined' && Array.isArray(window.__PENDING_SYNC_QUEUE__) && window.__PENDING_SYNC_QUEUE__.length > 0) {
+        return window.__PENDING_SYNC_QUEUE__.slice();
+      }
+      const rawQueue = (typeof localStorage !== 'undefined') ? localStorage.getItem('haushaltsbuch_pending_sync_queue') : null;
+      if (rawQueue) {
+        const parsed = JSON.parse(rawQueue);
+        if (Array.isArray(parsed)) queue.push(...parsed);
+      }
+    } catch (e) {}
+    if (queue.length === 0) {
+      try {
+        const legacy = (typeof window !== 'undefined' && window.__PENDING_SYNC_DATA__)
+          ? window.__PENDING_SYNC_DATA__
+          : ((typeof localStorage !== 'undefined' && localStorage.getItem('haushaltsbuch_pending_sync_data'))
+              ? JSON.parse(localStorage.getItem('haushaltsbuch_pending_sync_data'))
+              : null);
+        if (legacy) queue.push(legacy);
+      } catch (e) {}
+    }
+    return queue;
+  },
+
+  clearPendingSyncQueue() {
+    if (typeof window !== 'undefined') {
+      window.__PENDING_SYNC_QUEUE__ = [];
+      window.__PENDING_SYNC_DATA__ = null;
+    }
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.removeItem('haushaltsbuch_pending_sync_queue');
+        localStorage.removeItem('haushaltsbuch_pending_sync_data');
+      }
+    } catch (e) {}
+  },
+
+  async flushPendingSyncQueue() {
+    const queue = this.getPendingSyncQueue();
+    if (!queue || queue.length === 0) return 0;
+    if (!this._isVaultCurrentlyUnlocked()) return 0;
+    this.clearPendingSyncQueue();
+    let count = 0;
+    for (const item of queue) {
+      if (!item) continue;
+      const res = await this.importSyncedVaultData(item, null, Boolean(item.forceOverwrite));
+      if (res && res.applied) count++;
+    }
+    return count;
+  },
+
   // 8. TRESORDATEN IMPORTIEREN — Funktioniert immer (auch ohne PIN / bei Erststart!)
   async importSyncedVaultData(incomingData, onStatusUpdate, forceOverwrite = false) {
-    if (!incomingData) return;
+    if (!incomingData) return { applied: false, pending: false };
     this.isImporting = true;
 
     try {
@@ -2790,19 +3100,7 @@ const SyncEngine = {
         if (typeof saveStateToEncryptedStorage === 'function') {
           await saveStateToEncryptedStorage();
         }
-        if (typeof updateOverview === 'function') updateOverview();
-        if (typeof renderAccountsViewList === 'function') renderAccountsViewList();
-        if (typeof renderOverviewCreditAccordion === 'function') renderOverviewCreditAccordion();
-        if (typeof renderShoppingList === 'function') renderShoppingList();
-        if (typeof renderWishlist === 'function') renderWishlist();
-        if (typeof renderSavingPotsList === 'function') renderSavingPotsList();
-        if (typeof renderOverviewPeerLoans === 'function') renderOverviewPeerLoans();
-        if (typeof renderPeerLoans === 'function') renderPeerLoans();
-        if (typeof renderSettingsRecurringList === 'function') renderSettingsRecurringList();
-        if (typeof renderBudgetsList === 'function') renderBudgetsList();
-        if (typeof populateCategoriesDropdowns === 'function') populateCategoriesDropdowns();
-        if (typeof populateAllAccountDropdowns === 'function') populateAllAccountDropdowns();
-        if (typeof populateWishlistAccountDropdown === 'function') populateWishlistAccountDropdown();
+        this._refreshAllViewsAfterSync();
 
         const txCount = appState.transactions ? appState.transactions.length : 0;
         const msg = shouldOverwrite 
@@ -2810,7 +3108,7 @@ const SyncEngine = {
           : `Synchronisation erfolgreich! ${txCount} Buchungen synchronisiert.`;
         if (typeof announceNVDA === 'function') announceNVDA(msg, true);
         if (onStatusUpdate) onStatusUpdate('success', '🎉 ' + msg);
-        return;
+        return { applied: true, pending: false };
       }
 
       // FALL 2: GERÄT IST GESPERRT, ABER WIR KÖNNEN MIT BEKANNTER PIN (Z.B. BIOMETRIE) AUTOMATISCH ENTSPERREN & MERGEN/ÜBERSCHREIBEN
@@ -2834,27 +3132,36 @@ const SyncEngine = {
             if (typeof unlockApp === 'function') {
               unlockApp();
             }
+            this._refreshAllViewsAfterSync();
             const txCount = appState.transactions ? appState.transactions.length : 0;
             const msg = shouldOverwrite
               ? `Gerät erfolgreich zu 100% überschrieben! ${txCount} Buchungen aktiv und Tresor entsperrt.`
               : `Synchronisation erfolgreich! ${txCount} Buchungen geladen und Tresor entsperrt.`;
             if (typeof announceNVDA === 'function') announceNVDA(msg, true);
             if (onStatusUpdate) onStatusUpdate('success', '🎉 ' + msg);
-            return;
+            return { applied: true, pending: false };
           }
         } catch(e) {
           console.warn('[SyncEngine] Konnte Tresor nicht mit bekannter PIN entschlüsseln, warte auf Entsperrung:', e);
         }
       }
 
-      // FALL 3: GERÄT IST GESPERRT UND HAT BEREITS EINEN TRESOR -> DATEN ZWISCHENSPEICHERN BIS PIN EINGEGEBEN WIRD
+      // FALL 3: GERÄT IST GESPERRT UND HAT BEREITS EINEN TRESOR -> DATEN IN WARTESCHLANGE ZWISCHENSPEICHERN BIS PIN EINGEGEBEN WIRD
       if (!isUnlocked && hasVaultOnDisk) {
+        const queuedItem = JSON.parse(JSON.stringify(incomingData));
         if (shouldOverwrite) {
-          incomingData.forceOverwrite = true;
+          queuedItem.forceOverwrite = true;
         }
-        window.__PENDING_SYNC_DATA__ = incomingData;
+        const existingQueue = shouldOverwrite ? [] : this.getPendingSyncQueue();
+        existingQueue.push(queuedItem);
+        const trimmedQueue = existingQueue.slice(-10);
+        if (typeof window !== 'undefined') {
+          window.__PENDING_SYNC_QUEUE__ = trimmedQueue;
+          window.__PENDING_SYNC_DATA__ = queuedItem;
+        }
         try {
-          localStorage.setItem('haushaltsbuch_pending_sync_data', JSON.stringify(incomingData));
+          localStorage.setItem('haushaltsbuch_pending_sync_queue', JSON.stringify(trimmedQueue));
+          localStorage.setItem('haushaltsbuch_pending_sync_data', JSON.stringify(queuedItem));
         } catch(e) {}
         const msg = shouldOverwrite
           ? 'Master-Daten empfangen! Bitte berühre den Fingerabdrucksensor oder gib deine PIN ein, um das Gerät 1:1 zu überschreiben.'
@@ -2863,7 +3170,7 @@ const SyncEngine = {
         if (onStatusUpdate) onStatusUpdate('waiting_pin', '🔑 ' + msg);
         const lockStatusEl = document.getElementById('lock-sync-status');
         if (lockStatusEl) lockStatusEl.textContent = '✅ ' + msg;
-        return;
+        return { applied: false, pending: true };
       }
 
       // FALL 4: ERSTSTART (Kein Tresor auf Gerät, noch keine PIN eingerichtet)
@@ -2942,9 +3249,10 @@ const SyncEngine = {
               banner.style.background = 'rgba(76, 175, 80, 0.15)';
             }
           }
-          return;
+          return { applied: true, pending: false };
         }
       }
+      return { applied: false, pending: false };
     } catch (err) {
       console.error('[SyncEngine] importSyncedVaultData error:', err);
       throw new Error('Abgleich fehlgeschlagen: ' + err.message);

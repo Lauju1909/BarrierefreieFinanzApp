@@ -13563,29 +13563,38 @@ function unlockApp() {
   recordUnlockAudit();
   updateSecuritySettingsUI();
 
-  // Asynchrones E2E-Postfach beim Entsperren prüfen
+  // Asynchrones E2E-Postfach & ausstehende Sync-Daten beim Entsperren in sauberer Reihenfolge verarbeiten:
+  // ZUERST ausstehende (während Sperre empfangene) Daten einspielen, ERST DANACH Cloud-Abgleich starten!
   if (typeof SyncEngine !== 'undefined') {
-    if (typeof SyncEngine.startMailboxListener === 'function') {
-      SyncEngine.startMailboxListener();
-    }
-    if (typeof SyncEngine.checkMailbox === 'function') {
-      SyncEngine.checkMailbox(null, false).catch(() => {});
-    }
-  }
+    (async () => {
+      try {
+        if (typeof SyncEngine.flushPendingSyncQueue === 'function') {
+          await SyncEngine.flushPendingSyncQueue();
+        } else {
+          let pending = window.__PENDING_SYNC_DATA__;
+          if (!pending) {
+            try {
+              const storedPending = localStorage.getItem('haushaltsbuch_pending_sync_data');
+              if (storedPending) pending = JSON.parse(storedPending);
+            } catch (e) {}
+          }
+          if (pending) {
+            window.__PENDING_SYNC_DATA__ = null;
+            try { localStorage.removeItem('haushaltsbuch_pending_sync_data'); } catch (e) {}
+            await SyncEngine.importSyncedVaultData(pending, null, Boolean(pending.forceOverwrite));
+          }
+        }
+      } catch (e) {
+        console.warn('[UnlockSync] Fehler beim Anwenden ausstehender Sync-Daten:', e);
+      }
 
-  let pending = window.__PENDING_SYNC_DATA__;
-  if (!pending) {
-    try {
-      const storedPending = localStorage.getItem('haushaltsbuch_pending_sync_data');
-      if (storedPending) pending = JSON.parse(storedPending);
-    } catch(e) {}
-  }
-  if (pending && typeof SyncEngine !== 'undefined') {
-    window.__PENDING_SYNC_DATA__ = null;
-    try { localStorage.removeItem('haushaltsbuch_pending_sync_data'); } catch(e) {}
-    setTimeout(() => {
-      SyncEngine.importSyncedVaultData(pending, null, Boolean(pending.forceOverwrite));
-    }, 200);
+      if (typeof SyncEngine.startMailboxListener === 'function') {
+        SyncEngine.startMailboxListener();
+      }
+      if (typeof SyncEngine.checkMailbox === 'function') {
+        SyncEngine.checkMailbox(null, false).catch(() => {});
+      }
+    })();
   }
 }
 
@@ -17278,13 +17287,21 @@ async function triggerManualMailboxSync() {
   }
 }
 
-// Global: Neuesten Stand automatisch abrufen (Vordergrund, Fokus, Reconnect, Periodisch) & beim Verlassen flushen
+// Global: Neuesten Stand automatisch abrufen (Vordergrund, Fokus, Android-Resume, Reconnect, Periodisch) & beim Verlassen flushen
+function triggerForegroundSyncCheck() {
+  if (typeof SyncEngine === 'undefined' || !SyncEngine.isPaired()) return;
+  if (typeof SyncEngine.ensureAccountListenerAlive === 'function') {
+    SyncEngine.ensureAccountListenerAlive();
+  }
+  if (typeof SyncEngine.checkMailbox === 'function') {
+    SyncEngine.checkMailbox(null, false).catch(() => {});
+  }
+}
+
 window.addEventListener('visibilitychange', () => {
   if (typeof SyncEngine === 'undefined') return;
   if (document.visibilityState === 'visible') {
-    if (SyncEngine.isPaired() && typeof SyncEngine.checkMailbox === 'function') {
-      SyncEngine.checkMailbox(null, false).catch(() => {});
-    }
+    triggerForegroundSyncCheck();
   } else if (document.visibilityState === 'hidden') {
     if (typeof SyncEngine.hasSyncAccount === 'function' && SyncEngine.hasSyncAccount() && SyncEngine.getPersistentItem('haushaltsbuch_sync_dirty') === 'true') {
       SyncEngine.pushAccountState(null, { silent: true }).catch(() => {});
@@ -17293,11 +17310,15 @@ window.addEventListener('visibilitychange', () => {
 });
 
 window.addEventListener('focus', () => {
-  if (typeof SyncEngine !== 'undefined' && typeof SyncEngine.checkMailbox === 'function') {
-    if (SyncEngine.isPaired()) {
-      SyncEngine.checkMailbox(null, false).catch(() => {});
-    }
-  }
+  triggerForegroundSyncCheck();
+});
+
+window.addEventListener('pageshow', () => {
+  triggerForegroundSyncCheck();
+});
+
+document.addEventListener('resume', () => {
+  triggerForegroundSyncCheck();
 });
 
 window.addEventListener('online', () => {
@@ -17319,15 +17340,18 @@ window.addEventListener('pagehide', () => {
   }
 });
 
-// Periodischer Hintergrund-Abgleich (alle 60 Sekunden wenn sichtbar & Sync-Konto aktiv)
+// Periodischer Hintergrund-Abgleich (alle 20 Sekunden wenn sichtbar & Sync-Konto aktiv)
 if (typeof window !== 'undefined' && typeof document !== 'undefined' && typeof setInterval === 'function') {
   const _syncAccountPollTimer = setInterval(() => {
     if (document.visibilityState === 'visible' && typeof SyncEngine !== 'undefined') {
       if (typeof SyncEngine.hasSyncAccount === 'function' && SyncEngine.hasSyncAccount()) {
+        if (typeof SyncEngine.ensureAccountListenerAlive === 'function') {
+          SyncEngine.ensureAccountListenerAlive();
+        }
         SyncEngine.pullAccountLatest(null, { silent: true }).catch(() => {});
       }
     }
-  }, 60000);
+  }, 20000);
   if (_syncAccountPollTimer && typeof _syncAccountPollTimer.unref === 'function') {
     _syncAccountPollTimer.unref();
   }

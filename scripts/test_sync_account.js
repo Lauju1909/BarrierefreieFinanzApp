@@ -516,6 +516,35 @@ async function runTests() {
   assert.strictEqual(laptopDev.getAppState().transactions.length, 652, 'Logout must NEVER delete local financial data');
   console.log('✓ 8. Clean logout preserves all local financial data!');
 
+  // 9. Regressions-Test: Schnelle parallele Pushes (busy-Queue) dürfen keine Buchung verlieren + kein Ping-Pong
+  const busyState = JSON.parse(JSON.stringify(pcDev.getAppState()));
+  busyState.transactions = [
+    { id: 'tx_q1', date: '2026-12-25', amount: 12.5, desc: 'Schnell 1', updatedAt: 9001 }
+  ];
+  pcDev.setAppState(busyState);
+  const pA = pcDev.engine.pushAccountState(null, { silent: true });
+  busyState.transactions.push({ id: 'tx_q2', date: '2026-12-25', amount: 19.9, desc: 'Schnell 2', updatedAt: 9002 });
+  pcDev.setAppState(busyState);
+  const pB = pcDev.engine.pushAccountState(null, { silent: true });
+  await Promise.all([pA, pB]);
+  await new Promise(r => setTimeout(r, 800));
+  const checkDev = createVirtualDevice('Handy QuickCheck', true, MockWS, null);
+  await checkDev.engine.loginSyncAccount('laurin', 'Geheim1234!');
+  assert(checkDev.getAppState().transactions.some(t => t.id === 'tx_q2'), 'Queued busy push tx_q2 must reach second device');
+  checkDev.engine.stopAccountListener();
+  console.log('✓ 9. Rapid concurrent push queuing (no dropped busy saves) verified!');
+
+  // 10. Regressions-Test: Gesperrtes Handy mit bestehendem Tresor markiert Snapshot NICHT vor Entsperrung als gesehen
+  const lockedPhone = createVirtualDevice('Handy Gesperrt', true, MockWS, null);
+  lockedPhone.store.barrierefreie_finanzen_enc_v1 = 'mock_enc';
+  lockedPhone.store.barrierefreie_finanzen_salt_v1 = 'mock_salt';
+  const lockedLogin = await lockedPhone.engine.loginSyncAccount('laurin', 'Geheim1234!');
+  assert(lockedLogin.pullResult.pending >= 1, 'Locked device with existing vault must queue incoming updates as pending');
+  assert(!lockedPhone.store.haushaltsbuch_sync_v3_seen, 'Locked device must NOT mark snapshots seen before unlock');
+  assert(lockedPhone.engine.getPendingSyncQueue().length >= 1, 'Pending sync queue must hold incoming updates until unlock');
+  lockedPhone.engine.stopAccountListener();
+  console.log('✓ 10. Locked device pending queue (no premature seen-marking) verified!');
+
   console.log('\n===============================================================');
   console.log('ALL SYNC-KONTO v3 & OFFLINE MULTI-BROKER TESTS PASSED 100%!');
   console.log('===============================================================');
