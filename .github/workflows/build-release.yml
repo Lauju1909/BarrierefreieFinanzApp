@@ -63,6 +63,9 @@ jobs:
           if [ -f main.py ]; then
             sed -i -E "s/version=\"%\(prog\)s [0-9.]+\"/version=\"%\(prog\)s $NEW_VER\"/g" main.py
           fi
+          if [ -f src/main.rs ]; then
+            sed -i -E "s/const APP_VERSION: &str = \"[0-9.]+\";/const APP_VERSION: \&str = \"$NEW_VER\";/g" src/main.rs
+          fi
 
           if [ -f build_release.js ]; then
             node build_release.js
@@ -75,6 +78,7 @@ jobs:
           git add version.json
           [ -f app.js ] && git add app.js
           [ -f main.py ] && git add main.py
+          [ -f src/main.rs ] && git add src/main.rs
           for html in *.html; do
             [ -f "$html" ] && [ "$html" != "Haushaltsbuch_App.html" ] && git add "$html"
           done

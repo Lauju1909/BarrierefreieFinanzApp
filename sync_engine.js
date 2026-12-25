@@ -597,8 +597,41 @@ const SyncEngine = {
     return !!this.getSyncAccount();
   },
 
+  _sanitizeCustomServerUrl(rawUrl) {
+    const trimmed = String(rawUrl || '').trim();
+    if (!trimmed) return '';
+    try {
+      const parsed = new URL(trimmed);
+      const isHttps = parsed.protocol === 'https:';
+      const isLocalHttp = parsed.protocol === 'http:' && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost');
+      if (!isHttps && !isLocalHttp) {
+        throw new Error('Eigener Sync-Server muss HTTPS verwenden (nur localhost darf HTTP nutzen).');
+      }
+      return trimmed.replace(/\/+$/, '');
+    } catch (e) {
+      throw new Error(e.message && e.message.includes('HTTPS') ? e.message : 'Ungültige URL für eigenen Sync-Server.');
+    }
+  },
+
+  _stripDangerousKeys(obj) {
+    if (!obj || typeof obj !== 'object') return obj;
+    if (Array.isArray(obj)) {
+      return obj.map(item => this._stripDangerousKeys(item));
+    }
+    const clean = {};
+    for (const key of Object.keys(obj)) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+      clean[key] = this._stripDangerousKeys(obj[key]);
+    }
+    return clean;
+  },
+
   saveSyncAccount(accountObj) {
     if (!accountObj || !accountObj.channelId || !accountObj.syncSecret || !accountObj.username) return;
+    let safeCustomUrl = '';
+    if (accountObj.customServerUrl && String(accountObj.customServerUrl).trim()) {
+      safeCustomUrl = this._sanitizeCustomServerUrl(accountObj.customServerUrl);
+    }
     const clean = {
       version: 3,
       username: String(accountObj.username).trim().toLowerCase(),
@@ -608,7 +641,7 @@ const SyncEngine = {
       fingerprint: String(accountObj.fingerprint || (accountObj.channelId.substring(0, 4) + '-' + accountObj.channelId.substring(4, 8)).toUpperCase()),
       connectedAt: accountObj.connectedAt || new Date().toISOString(),
       autoSync: accountObj.autoSync !== false,
-      customServerUrl: (accountObj.customServerUrl || '').trim()
+      customServerUrl: safeCustomUrl
     };
     this.setPersistentItem('haushaltsbuch_sync_account', JSON.stringify(clean));
     this._persistPairingToDisk(this.getPairedDevices());
@@ -1450,7 +1483,7 @@ const SyncEngine = {
 
     const plainBytes = await this._decompressBytes(new Uint8Array(decryptedBuf), payload.cmp || 'none');
     const dec = new TextDecoder();
-    return JSON.parse(dec.decode(plainBytes));
+    return this._stripDangerousKeys(JSON.parse(dec.decode(plainBytes)));
   },
 
   async decryptWithAnyKnownCode(payload, preferredCode = null) {

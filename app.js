@@ -7692,16 +7692,20 @@ function renderTransactionList(list, containerId, emptyText) {
     }
 
     // JEDER EINTRAG HAT BEARBEITEN & LÖSCHEN BUTTONS (AUCH DAUERHAFTE!)
+    const safeRecId = escapeHTML(String(tx.recurringId || '')).replace(/'/g, '&#39;');
+    const safeTxId = escapeHTML(String(tx.id || '')).replace(/'/g, '&#39;');
+    const safeCatAria = escapeHTML(tx.category || tx.name || '');
+
     const editBtn = tx.isRecurring
-      ? `<button type="button" class="btn-edit-tx" onclick="openEditRecModal('${tx.recurringId}')" title="Dauerauftrag / Sparplan bearbeiten" aria-label="Dauerauftrag ${tx.category || tx.name || ''} bearbeiten">✏️ Bearbeiten</button>`
-      : `<button type="button" class="btn-edit-tx" onclick="openEditModal('${tx.id}')" title="Buchung bearbeiten" aria-label="Buchung ${tx.category || ''} bearbeiten">✏️ Bearbeiten</button>`;
+      ? `<button type="button" class="btn-edit-tx" onclick="openEditRecModal('${safeRecId}')" title="Dauerauftrag / Sparplan bearbeiten" aria-label="Dauerauftrag ${safeCatAria} bearbeiten">✏️ Bearbeiten</button>`
+      : `<button type="button" class="btn-edit-tx" onclick="openEditModal('${safeTxId}')" title="Buchung bearbeiten" aria-label="Buchung ${safeCatAria} bearbeiten">✏️ Bearbeiten</button>`;
 
     const deleteBtn = tx.isRecurring
-      ? `<button type="button" class="btn-delete-tx" onclick="openEndOrDeleteRecModal('${tx.recurringId}')" title="Dauerauftrag / Sparplan beenden oder löschen" aria-label="Dauerauftrag ${tx.category || tx.name || ''} beenden oder löschen">🗑️ Beenden / Löschen</button>`
-      : `<button type="button" class="btn-delete-tx" onclick="deleteTransaction('${tx.id}')" title="Buchung löschen" aria-label="Buchung ${tx.category || ''} löschen">🗑️ Löschen</button>`;
+      ? `<button type="button" class="btn-delete-tx" onclick="openEndOrDeleteRecModal('${safeRecId}')" title="Dauerauftrag / Sparplan beenden oder löschen" aria-label="Dauerauftrag ${safeCatAria} beenden oder löschen">🗑️ Beenden / Löschen</button>`
+      : `<button type="button" class="btn-delete-tx" onclick="deleteTransaction('${safeTxId}')" title="Buchung löschen" aria-label="Buchung ${safeCatAria} löschen">🗑️ Löschen</button>`;
 
     const receiptBtn = tx.receipt
-      ? `<button type="button" class="btn-receipt-tx" onclick="openReceiptModalByTxId('${tx.id}')" title="Beleg / Quittung ansehen" aria-label="Beleg zu ${escapeHTML(tx.category || tx.name || '')} ansehen">🧾 Beleg</button>`
+      ? `<button type="button" class="btn-receipt-tx" onclick="openReceiptModalByTxId('${safeTxId}')" title="Beleg / Quittung ansehen" aria-label="Beleg zu ${safeCatAria} ansehen">🧾 Beleg</button>`
       : '';
 
     const hasSub = tx.subcategory && tx.subcategory !== 'Gesamt / Allgemein' && tx.subcategory !== tx.category;
@@ -7713,13 +7717,18 @@ function renderTransactionList(list, containerId, emptyText) {
     }
 
     let accountBadgeText = '';
+    let accountBadgePlain = '';
     if (isTransfer) {
-      accountBadgeText = `${dateFormatted} | Von: ${formatAccountName(tx.fromAccount)} ➔ An: ${formatAccountName(tx.toAccount)}`;
+      accountBadgePlain = `${dateFormatted} | Von: ${formatAccountName(tx.fromAccount)} ➔ An: ${formatAccountName(tx.toAccount)}`;
+      accountBadgeText = `${escapeHTML(dateFormatted)} | Von: ${escapeHTML(formatAccountName(tx.fromAccount))} ➔ An: ${escapeHTML(formatAccountName(tx.toAccount))}`;
     } else if (tx.splitType === 'shared_no_repay') {
+      const personPlain = tx.splitPerson ? ` (Anteil ${tx.splitPerson})` : '';
       const personStr = tx.splitPerson ? ` (Anteil ${escapeHTML(tx.splitPerson)})` : '';
-      accountBadgeText = `${dateFormatted} | 👥 Geteilt${personStr} • Nicht vom Konto abgebucht`;
+      accountBadgePlain = `${dateFormatted} | 👥 Geteilt${personPlain} • Nicht vom Konto abgebucht`;
+      accountBadgeText = `${escapeHTML(dateFormatted)} | 👥 Geteilt${personStr} • Nicht vom Konto abgebucht`;
     } else {
-      accountBadgeText = `${dateFormatted} | ${formatAccountName(tx.account)}`;
+      accountBadgePlain = `${dateFormatted} | ${formatAccountName(tx.account)}`;
+      accountBadgeText = `${escapeHTML(dateFormatted)} | ${escapeHTML(formatAccountName(tx.account))}`;
     }
 
     let sharedBadge = '';
@@ -7739,7 +7748,7 @@ function renderTransactionList(list, containerId, emptyText) {
               ${statusBadge}
               ${sharedBadge}
               ${tx.receipt ? '<span class="status-badge" style="background: rgba(2, 132, 199, 0.14); color: var(--accent-action); border: 1px solid var(--accent-action);">🧾 Beleg</span>' : ''}
-              ${tx.description ? `<span class="tx-note">${tx.description}</span>` : ''}
+              ${tx.description ? `<span class="tx-note">${escapeHTML(tx.description)}</span>` : ''}
               ${(tx.tags && tx.tags.length > 0) ? tx.tags.map(tag => `<span class="tx-tag-pill" style="font-size: 11px; padding: 2px 8px; border-radius: 10px; background: rgba(156, 39, 176, 0.1); color: #7B1FA2; border: 1px solid rgba(156, 39, 176, 0.3); margin-right: 4px;">${escapeHTML(tag)}</span>`).join('') : ''}
               ${tx.isTaxDeductible ? '<span class="status-badge" style="background: rgba(76, 175, 80, 0.14); color: #2E7D32; border: 1px solid #4CAF50;">⚖️ Steuer</span>' : ''}
             </div>
@@ -7756,7 +7765,7 @@ function renderTransactionList(list, containerId, emptyText) {
       // SMARTPHONE (TalkBack): flüssiger Satz als sr-only Text
       const catClean = tx.category || (isTransfer ? 'Umbuchung' : 'Buchung');
       const subClean = hasSub ? `, ${tx.subcategory}` : '';
-      const txSpeech = `${isIncome ? 'Einnahme' : (isTransfer ? 'Umbuchung' : 'Ausgabe')} ${catClean}${subClean}: ${formatCurrency(tx.amount)}, ${accountBadgeText}.${isEffectivelyPlanned ? ' Status: Geplant.' : ''}${tx.description ? ' Notiz: ' + tx.description + '.' : ''}`;
+      const txSpeech = `${isIncome ? 'Einnahme' : (isTransfer ? 'Umbuchung' : 'Ausgabe')} ${catClean}${subClean}: ${formatCurrency(tx.amount)}, ${accountBadgePlain}.${isEffectivelyPlanned ? ' Status: Geplant.' : ''}${tx.description ? ' Notiz: ' + tx.description + '.' : ''}`;
 
       html += `
         <li class="tx-item" tabindex="0">
@@ -7769,7 +7778,7 @@ function renderTransactionList(list, containerId, emptyText) {
               ${statusBadge}
               ${sharedBadge}
               ${tx.receipt ? '<span class="status-badge" style="background: rgba(2, 132, 199, 0.14); color: var(--accent-action); border: 1px solid var(--accent-action);">🧾 Beleg</span>' : ''}
-              ${tx.description ? `<span class="tx-note">${tx.description}</span>` : ''}
+              ${tx.description ? `<span class="tx-note">${escapeHTML(tx.description)}</span>` : ''}
               ${(tx.tags && tx.tags.length > 0) ? tx.tags.map(tag => `<span class="tx-tag-pill" style="font-size: 11px; padding: 2px 8px; border-radius: 10px; background: rgba(156, 39, 176, 0.1); color: #7B1FA2; border: 1px solid rgba(156, 39, 176, 0.3); margin-right: 4px;">${escapeHTML(tag)}</span>`).join('') : ''}
               ${tx.isTaxDeductible ? '<span class="status-badge" style="background: rgba(76, 175, 80, 0.14); color: #2E7D32; border: 1px solid #4CAF50;">⚖️ Steuer</span>' : ''}
             </div>
@@ -12550,23 +12559,27 @@ function renderSettingsRecurringList() {
       }
     }
 
+    const safeRecId = escapeHTML(String(rec.id || '')).replace(/'/g, '&#39;');
+    const safeRecTitle = escapeHTML(rec.name || rec.category || '');
+    const safeRecAcc = escapeHTML(formatAccountName(rec.account || rec.fromAccount));
+
     html += `
       <li class="tx-item" tabindex="0">
         <div class="tx-info">
           <span class="tx-icon" aria-hidden="true">🔁</span>
           <div class="tx-details">
             <div style="display: flex; align-items: center; flex-wrap: wrap;">
-              <span class="tx-cat-name">${rec.name || rec.category}</span>
+              <span class="tx-cat-name">${safeRecTitle}</span>
               ${statusBadge}
             </div>
-            <span class="tx-account-badge">${freqLabel} | Am ${rec.day}. des Monats | ${formatAccountName(rec.account || rec.fromAccount)}</span>
+            <span class="tx-account-badge">${escapeHTML(freqLabel)} | Am ${Number(rec.day) || 1}. des Monats | ${safeRecAcc}</span>
             ${contractSub}
           </div>
         </div>
         <div class="tx-amount-col">
-          <span class="tx-sum ${rec.type}">${rec.type === 'income' ? '+' : '-'} ${formatCurrency(rec.amount)}</span>
-          <button type="button" class="btn-edit-tx" onclick="openEditRecModal('${rec.id}')">✏️ Bearbeiten</button>
-          <button type="button" class="btn-delete-tx" onclick="openEndOrDeleteRecModal('${rec.id}')">🗑️ Beenden / Löschen</button>
+          <span class="tx-sum ${escapeHTML(rec.type || '')}">${rec.type === 'income' ? '+' : '-'} ${formatCurrency(rec.amount)}</span>
+          <button type="button" class="btn-edit-tx" onclick="openEditRecModal('${safeRecId}')">✏️ Bearbeiten</button>
+          <button type="button" class="btn-delete-tx" onclick="openEndOrDeleteRecModal('${safeRecId}')">🗑️ Beenden / Löschen</button>
         </div>
       </li>
     `;

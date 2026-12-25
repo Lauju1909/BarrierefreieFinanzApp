@@ -12,10 +12,48 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
-const APP_VERSION: &str = "6.9.75";
+const APP_VERSION: &str = "6.9.86";
 const BASE_PORT: u16 = 48123;
 const MAX_PORT_OFFSET: u16 = 15;
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const EMBEDDED_APP_HTML: &str = include_str!("../Haushaltsbuch_App.html");
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn sanitize_json_for_script_tag(raw: &str) -> String {
+    raw.replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+fn escape_json_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
 
 #[repr(C)]
 struct SystemTimeWin {
@@ -284,6 +322,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     header_end_pos = Some(pos);
                     break;
                 }
+                if request_data.len() > MAX_HEADER_BYTES {
+                    send_http_response(&mut stream, 413, "application/json", b"{\"error\":\"Header too large\"}", state.port);
+                    return;
+                }
             }
             _ => break,
         }
@@ -344,10 +386,15 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
         (method, raw_url, content_length, token_header)
     };
 
+    if content_length > MAX_BODY_BYTES {
+        send_http_response(&mut stream, 413, "application/json", b"{\"error\":\"Payload too large\"}", state.port);
+        return;
+    }
+
     let body_start = header_end_pos + 4;
     let mut current_body_len = request_data.len() - body_start;
 
-    while current_body_len < content_length {
+    while current_body_len < content_length && current_body_len < MAX_BODY_BYTES {
         let read_n = match stream.read(&mut buf) {
             Ok(bytes) if bytes > 0 => bytes,
             _ => break,
@@ -390,7 +437,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
         state.last_heartbeat.store(now_secs(), Ordering::SeqCst);
         let resp = format!(
             "{{\"status\":\"alive\",\"machineName\":\"{}\"}}",
-            state.machine_name
+            escape_json_string(&state.machine_name)
         );
         send_http_response(
             &mut stream,
@@ -402,11 +449,11 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
         return;
     }
 
-    // Security check for /api/ routes (erfordert gültigen Session-/Vault-Token)
+    // Security check for /api/ routes (erfordert gültigen Session-/Vault-Token im Constant-Time-Vergleich)
     if clean_url.starts_with("/api/") {
         let token_match = token_header
             .as_deref()
-            .map(|t| t == state.session_token)
+            .map(|t| constant_time_eq(t.as_bytes(), state.session_token.as_bytes()))
             .unwrap_or(false);
         if !token_match {
             let forbidden = b"{\"error\":\"Forbidden: Invalid or missing security token\"}";
@@ -563,9 +610,13 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             "{}".to_string()
         };
 
+        let safe_vault_json = sanitize_json_for_script_tag(&vault_json);
+        let safe_pairing_json = sanitize_json_for_script_tag(&pairing_json);
+        let safe_machine_name = escape_json_string(&state.machine_name);
+
         let script_tag = format!(
             "<script id=\"disk-vault-data\">window.__DISK_VAULT__ = {}; window.__PAIRED_DEVICE__ = {}; window.__LOCAL_PORT__ = {}; window.__AUTH_TOKEN__ = \"{}\"; window.__MACHINE_NAME__ = \"{}\";</script>",
-            vault_json, pairing_json, state.port, state.session_token, state.machine_name
+            safe_vault_json, safe_pairing_json, state.port, state.session_token, safe_machine_name
         );
 
         let html = if EMBEDDED_APP_HTML.contains("id=\"disk-vault-data\"") {
@@ -600,12 +651,17 @@ fn send_http_response(
         200 => "OK",
         403 => "Forbidden",
         404 => "Not Found",
+        413 => "Payload Too Large",
         _ => "Error",
     };
     let header = format!(
         "HTTP/1.1 {} {}\r\n\
          Content-Type: {}\r\n\
          Content-Length: {}\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         X-Frame-Options: DENY\r\n\
+         Referrer-Policy: no-referrer\r\n\
+         Cache-Control: no-store\r\n\
          Access-Control-Allow-Origin: http://127.0.0.1:{}\r\n\
          Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
          Access-Control-Allow-Headers: Content-Type, X-Session-Token, X-Vault-Token\r\n\
