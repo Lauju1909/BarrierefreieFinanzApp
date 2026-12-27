@@ -13502,6 +13502,22 @@ async function saveStateToEncryptedStorage() {
   if (!cryptoKey) return;
 
   try {
+    // Jede lokale Änderung (auch neue Ausgaben!) bekommt automatisch einen aktuellen Zeitstempel,
+    // damit kein älterer Sync-Stand sie jemals überschreiben kann:
+    if (appState && typeof appState === 'object' && !(typeof SyncEngine !== 'undefined' && SyncEngine.isImporting)) {
+      const nowTs = Date.now();
+      appState.lastModified = nowTs;
+      for (const key of ['transactions', 'accounts', 'recurring', 'wishlist', 'shoppingList', 'savingPots', 'peerLoans']) {
+        if (Array.isArray(appState[key])) {
+          for (const item of appState[key]) {
+            if (item && typeof item === 'object' && !item.updatedAt) {
+              item.updatedAt = nowTs;
+            }
+          }
+        }
+      }
+    }
+
     const encryptedVaultBase64 = await encryptData(appState, cryptoKey);
     const saltBase64 = currentSaltBase64 || localStorage.getItem(STORAGE_SALT_KEY) || (window.__DISK_VAULT__ && window.__DISK_VAULT__.salt);
 
