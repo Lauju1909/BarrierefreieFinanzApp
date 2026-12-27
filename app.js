@@ -13542,13 +13542,18 @@ async function saveStateToEncryptedStorage() {
     const payload = JSON.stringify({ salt: saltBase64, vault: encryptedVaultBase64 });
 
     try {
-      await fetch(`http://127.0.0.1:${port}/api/save_vault`, {
+      // WICHTIG: KEIN keepalive:true verwenden! Chrome/Edge bricht fetch(keepalive:true) ab >64 KB still ab!
+      const saveResp = await fetch(`http://127.0.0.1:${port}/api/save_vault`, {
         method: 'POST',
         headers: getVaultApiHeaders({ 'Content-Type': 'application/json' }),
-        body: payload,
-        keepalive: true
+        body: payload
       });
-    } catch(e) {}
+      if (!saveResp.ok) {
+        console.error('Disk-Save HTTP-Fehler:', saveResp.status);
+      }
+    } catch(e) {
+      console.error('Disk-Save fehlgeschlagen:', e);
+    }
 
     // 5. Asynchrones E2E-Postfach im Hintergrund versiegeln und hinterlegen
     if (typeof SyncEngine !== 'undefined' && typeof SyncEngine.scheduleMailboxPush === 'function') {
