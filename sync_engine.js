@@ -2093,7 +2093,19 @@ const SyncEngine = {
 
         for (let i = 0; i < orderedToApply.length; i++) {
           const snap = orderedToApply[i];
-          const isForce = Boolean(i === 0 && (snap.forceOverwrite || snap.mode === 'FORCE_OVERWRITE'));
+          let isForce = Boolean(i === 0 && (snap.forceOverwrite || snap.mode === 'FORCE_OVERWRITE'));
+          // SCHUTZ GEGEN ALTE FORCE-OVERWRITE-SNAPSHOTS (z.B. Handy überschreibt neueren PC!):
+          if (isForce && this._isVaultCurrentlyUnlocked() && typeof appState !== 'undefined' && appState) {
+            const localMaxTs = this._getStateMaxTimestamp(appState);
+            const snapIncoming = (snap.vault && snap.vault.appState) ? snap.vault.appState : snap.vault;
+            const incomingMaxTs = Math.max(Number(snap.timestamp || 0), this._getStateMaxTimestamp(snapIncoming));
+            if (localMaxTs > 0 && incomingMaxTs > 0 && localMaxTs > incomingMaxTs) {
+              console.warn(`[SyncEngine] Blockiere älteren FORCE_OVERWRITE (incoming=${incomingMaxTs} < local=${localMaxTs}) -> schalte auf sicheren MERGE um!`);
+              isForce = false;
+              snap.forceOverwrite = false;
+              if (snap.mode === 'FORCE_OVERWRITE') snap.mode = 'MERGE';
+            }
+          }
           const importRes = await this.importSyncedVaultData(snap.vault, silent ? null : onStatusUpdate, isForce);
           lastSenderName = snap.sender || 'Partnergerät';
           if (importRes && importRes.pending) {
@@ -3092,6 +3104,32 @@ const SyncEngine = {
     return count;
   },
 
+  // Ermittelt den echten neuesten Änderungs-Zeitstempel eines Tresor-Zustands (PC vs. Handy Schutz)
+  _getStateMaxTimestamp(state) {
+    if (!state || typeof state !== 'object') return 0;
+    let maxTs = Math.max(Number(state.lastModified || 0), Number(state.updatedAt || 0));
+    const listKeys = ['transactions', 'accounts', 'recurring', 'wishlist', 'shoppingList', 'savingPots', 'peerLoans'];
+    for (const k of listKeys) {
+      const arr = state[k];
+      if (!Array.isArray(arr)) continue;
+      for (const item of arr) {
+        if (!item || typeof item !== 'object') continue;
+        const ts = Math.max(Number(item.updatedAt || 0), Number(item.createdAt || 0));
+        if (ts > maxTs) maxTs = ts;
+      }
+    }
+    if (state.deletedEntities && typeof state.deletedEntities === 'object') {
+      for (const tMap of Object.values(state.deletedEntities)) {
+        if (!tMap || typeof tMap !== 'object') continue;
+        for (const dTs of Object.values(tMap)) {
+          const n = Number(dTs || 0);
+          if (n > maxTs) maxTs = n;
+        }
+      }
+    }
+    return maxTs;
+  },
+
   // 8. TRESORDATEN IMPORTIEREN — Funktioniert immer (auch ohne PIN / bei Erststart!)
   async importSyncedVaultData(incomingData, onStatusUpdate, forceOverwrite = false) {
     if (!incomingData) return { applied: false, pending: false };
@@ -3099,7 +3137,17 @@ const SyncEngine = {
 
     try {
       const incoming = incomingData.appState || incomingData;
-      const shouldOverwrite = Boolean(forceOverwrite || incomingData.forceOverwrite || incomingData.mode === 'FORCE_OVERWRITE');
+      let shouldOverwrite = Boolean(forceOverwrite || incomingData.forceOverwrite || incomingData.mode === 'FORCE_OVERWRITE');
+
+      // ZWEITER SICHERHEITS-GUARD: Niemals neuere lokale Daten durch älteren Master-Stand überschreiben!
+      if (shouldOverwrite && typeof appState !== 'undefined' && appState !== null) {
+        const localMaxTs = this._getStateMaxTimestamp(appState);
+        const incomingMaxTs = Math.max(Number(incomingData.timestamp || 0), this._getStateMaxTimestamp(incoming));
+        if (localMaxTs > 0 && incomingMaxTs > 0 && localMaxTs > incomingMaxTs) {
+          console.warn(`[SyncEngine/import] Lokale Daten sind neuer (${localMaxTs} > ${incomingMaxTs}) -> schalte auf sicheren MERGE statt Überschreiben!`);
+          shouldOverwrite = false;
+        }
+      }
 
       const isUnlocked = typeof cryptoKey !== 'undefined' && cryptoKey !== null;
       const storedEnc = localStorage.getItem('barrierefreie_finanzen_enc_v1') || 
@@ -3364,48 +3412,61 @@ const SyncEngine = {
       });
     });
 
-    const isTxDeleted = (id) => Boolean(appState.deletedEntities.transactions && appState.deletedEntities.transactions[String(id)]);
-    const isRecDeleted = (id) => Boolean(appState.deletedEntities.recurring && appState.deletedEntities.recurring[String(id)]);
-    const isWishDeleted = (id) => Boolean(appState.deletedEntities.wishlist && appState.deletedEntities.wishlist[String(id)]);
-    const isShopDeleted = (id) => Boolean(appState.deletedEntities.shoppingList && appState.deletedEntities.shoppingList[String(id)]);
-    const isPotDeleted = (id) => Boolean(appState.deletedEntities.savingPots && appState.deletedEntities.savingPots[String(id)]);
-    const isLoanDeleted = (id) => Boolean(appState.deletedEntities.peerLoans && appState.deletedEntities.peerLoans[String(id)]);
-    const isAccDeleted = (id) => Boolean(appState.deletedEntities.accounts && appState.deletedEntities.accounts[String(id)]);
+    const isEntityDeleted = (type, itemOrId) => {
+      const map = appState.deletedEntities && appState.deletedEntities[type];
+      if (!map) return false;
+      const id = (itemOrId && typeof itemOrId === 'object') ? String(itemOrId.id) : String(itemOrId);
+      const delTs = Number(map[id] || 0);
+      if (!delTs) return false;
+      if (itemOrId && typeof itemOrId === 'object') {
+        const itemTs = Number(itemOrId.updatedAt || 0);
+        // Neuere Bearbeitung auf einem Gerät gewinnt gegen ältere Löschmarkierung!
+        if (itemTs > delTs) return false;
+      }
+      return true;
+    };
+    const isTxDeleted = (itemOrId) => isEntityDeleted('transactions', itemOrId);
+    const isRecDeleted = (itemOrId) => isEntityDeleted('recurring', itemOrId);
+    const isWishDeleted = (itemOrId) => isEntityDeleted('wishlist', itemOrId);
+    const isShopDeleted = (itemOrId) => isEntityDeleted('shoppingList', itemOrId);
+    const isPotDeleted = (itemOrId) => isEntityDeleted('savingPots', itemOrId);
+    const isLoanDeleted = (itemOrId) => isEntityDeleted('peerLoans', itemOrId);
+    const isAccDeleted = (itemOrId) => isEntityDeleted('accounts', itemOrId);
     const isBudgetDeleted = (cat) => Boolean(appState.deletedEntities.budgets && appState.deletedEntities.budgets[String(cat)]);
 
-    // 1. Lokale Listen von gelöschten Elementen bereinigen (falls auf anderem Gerät gelöscht)
+    // 1. Lokale Listen von gelöschten Elementen bereinigen (falls auf anderem Gerät neuer gelöscht)
     if (Array.isArray(appState.transactions)) {
-      appState.transactions = appState.transactions.filter(t => t && t.id && !isTxDeleted(t.id));
+      appState.transactions = appState.transactions.filter(t => t && t.id && !isTxDeleted(t));
     } else {
       appState.transactions = [];
     }
 
     if (Array.isArray(appState.recurring)) {
-      appState.recurring = appState.recurring.filter(r => r && r.id && !isRecDeleted(r.id));
+      appState.recurring = appState.recurring.filter(r => r && r.id && !isRecDeleted(r));
     } else {
       appState.recurring = [];
     }
 
     if (Array.isArray(appState.wishlist)) {
-      appState.wishlist = appState.wishlist.filter(w => w && w.id && !isWishDeleted(w.id));
+      appState.wishlist = appState.wishlist.filter(w => w && w.id && !isWishDeleted(w));
     } else {
       appState.wishlist = [];
     }
 
     if (Array.isArray(appState.shoppingList)) {
-      appState.shoppingList = appState.shoppingList.filter(s => s && s.id && !isShopDeleted(s.id));
+      appState.shoppingList = appState.shoppingList.filter(s => s && s.id && !isShopDeleted(s));
     } else {
       appState.shoppingList = [];
     }
 
     if (Array.isArray(appState.savingPots)) {
-      appState.savingPots = appState.savingPots.filter(p => p && p.id && !isPotDeleted(p.id));
+      appState.savingPots = appState.savingPots.filter(p => p && p.id && !isPotDeleted(p));
     } else {
       appState.savingPots = [];
     }
 
     if (Array.isArray(appState.peerLoans)) {
-      appState.peerLoans = appState.peerLoans.filter(l => l && l.id && !isLoanDeleted(l.id));
+      appState.peerLoans = appState.peerLoans.filter(l => l && l.id && !isLoanDeleted(l));
     } else {
       appState.peerLoans = [];
     }
@@ -3413,7 +3474,7 @@ const SyncEngine = {
     if (Array.isArray(appState.accounts)) {
       // Mindestens 1 Konto immer behalten
       if (appState.accounts.length > 1) {
-        appState.accounts = appState.accounts.filter(a => a && a.id && !isAccDeleted(a.id));
+        appState.accounts = appState.accounts.filter(a => a && a.id && !isAccDeleted(a));
       }
     } else {
       appState.accounts = [];
@@ -3459,7 +3520,7 @@ const SyncEngine = {
         if (!existing) {
           appState.accounts.push(a);
           existingAccMap.set(String(a.id), a);
-        } else if ((a.updatedAt || 0) >= (existing.updatedAt || 0)) {
+        } else if ((a.updatedAt || 0) > (existing.updatedAt || 0)) {
           Object.assign(existing, a);
         } else {
           if (a.name && !existing.name) existing.name = a.name;

@@ -1,8 +1,9 @@
 {
   "version": "6.9.88",
   "name": "Barrierefreie Finanz-App & Haushaltsbuch",
-  "buildDate": "2026-12-25",
+  "buildDate": "2026-12-27",
   "features": [
+    "🛡️ Sync-Überschreibschutz (PC ↔ Handy): Ältere Handy-Snapshots (auch bei Force-Overwrite / Retained-Nachrichten) können neuere PC-Daten nicht mehr überschreiben – automatisches Zeitstempel-Merging schützt alle neueren Buchungen & Kontostände",
     "🅿️ Offizielle PayPal-Anbindung (REST-API – Nur Leserechte): Sicheres Einlesen von PayPal-Umsätzen mit Vorab-Prüfung, Duplikatschutz, automatischem Sync beim Start und Demo-Modus",
     "⚙️ Intelligente Auto-Kategorisierung & Selbstlernende Regeln: Automatische Händlerzuordnung (Supermarkt, Tanken, Streaming, Lieferdienst) mit interaktiver Regelverwaltung in den Einstellungen",
     "🔮 „Frei verfügbares Einkommen“ / Monats-Prognose: Berechnung des freien Restbudgets und Tagesbudgets bis Monatsende unter Einbeziehung aller noch ausstehenden Fixkosten",
