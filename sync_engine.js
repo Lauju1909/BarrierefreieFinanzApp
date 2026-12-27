@@ -3342,7 +3342,7 @@ const SyncEngine = {
     }
   },
 
-  // 8b. MASTER-OVERWRITE: APP-STATE 1:1 DURCH EINGEHENDE DATEN ERSETZEN
+  // 8b. MASTER-OVERWRITE: APP-STATE ERSETZEN — ABER NIEMALS UNSYNCHRONISIERTE LOKALE BUCHUNGEN LÖSCHEN!
   overwriteAppStateFromIncoming(incoming) {
     if (!incoming) return;
     if (typeof appState === 'undefined' || appState === null) {
@@ -3350,6 +3350,12 @@ const SyncEngine = {
     }
 
     const prevLocalDevName = (appState.userSettings && appState.userSettings.deviceName) ? appState.userSettings.deviceName : null;
+    // Unsynchronisierte lokale Einträge retten, die im eingehenden Stand fehlen UND dort nicht explizit gelöscht wurden:
+    const prevLocalLists = {};
+    const listKeys = ['transactions', 'recurring', 'wishlist', 'shoppingList', 'savingPots', 'peerLoans'];
+    for (const k of listKeys) {
+      prevLocalLists[k] = Array.isArray(appState[k]) ? JSON.parse(JSON.stringify(appState[k])) : [];
+    }
 
     // 1:1 Kopie aller Datenbereiche
     appState.accounts = Array.isArray(incoming.accounts) ? JSON.parse(JSON.stringify(incoming.accounts)) : (appState.accounts || []);
@@ -3363,6 +3369,22 @@ const SyncEngine = {
     appState.budgets = incoming.budgets ? JSON.parse(JSON.stringify(incoming.budgets)) : {};
     appState.customCategories = incoming.customCategories ? JSON.parse(JSON.stringify(incoming.customCategories)) : { exp: {}, inc: {}, trf: {} };
     appState.deletedEntities = incoming.deletedEntities ? JSON.parse(JSON.stringify(incoming.deletedEntities)) : {};
+
+    // Lokale neue Buchungen/Einträge bewahren, falls das Partnergerät sie noch gar nicht kannte (nicht in deletedEntities):
+    for (const k of listKeys) {
+      const incIds = new Set((appState[k] || []).filter(x => x && x.id).map(x => String(x.id)));
+      const delMap = (appState.deletedEntities && appState.deletedEntities[k]) ? appState.deletedEntities[k] : {};
+      for (const localItem of prevLocalLists[k]) {
+        if (!localItem || !localItem.id) continue;
+        const idStr = String(localItem.id);
+        const delTs = Number(delMap[idStr] || 0);
+        const itemTs = Number(localItem.updatedAt || localItem.createdAt || 0);
+        if (!incIds.has(idStr) && (!delTs || itemTs > delTs)) {
+          appState[k].push(localItem);
+          incIds.add(idStr);
+        }
+      }
+    }
 
     if (Array.isArray(incoming.categoryRules)) {
       appState.categoryRules = JSON.parse(JSON.stringify(incoming.categoryRules));
