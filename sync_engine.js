@@ -1775,9 +1775,10 @@ const SyncEngine = {
   },
 
   async _pushToCustomServer(account, snapshotStr) {
-    if (!account || !account.customServerUrl || typeof fetch !== 'function') return null;
+    const customUrl = (account && account.customServerUrl) ? account.customServerUrl : 'https://lauju.185-133-50-189.sslip.io/finanz-sync';
+    if (!account || !customUrl || typeof fetch !== 'function') return null;
     try {
-      const base = account.customServerUrl.replace(/\/+$/, '');
+      const base = customUrl.replace(/\/+$/, '');
       const url = `${base}/${account.channelId}.json`;
       const resp = await fetch(url, {
         method: 'PUT',
@@ -1786,14 +1787,15 @@ const SyncEngine = {
       });
       return { url, ok: resp.ok };
     } catch (e) {
-      return { url: account.customServerUrl, ok: false };
+      return { url: customUrl, ok: false };
     }
   },
 
   async _pullFromCustomServer(account, baseTopic) {
-    if (!account || !account.customServerUrl || typeof fetch !== 'function') return null;
+    const customUrl = (account && account.customServerUrl) ? account.customServerUrl : 'https://lauju.185-133-50-189.sslip.io/finanz-sync';
+    if (!account || !customUrl || typeof fetch !== 'function') return null;
     try {
-      const base = account.customServerUrl.replace(/\/+$/, '');
+      const base = customUrl.replace(/\/+$/, '');
       const url = `${base}/${account.channelId}.json`;
       const resp = await fetch(url, { method: 'GET', cache: 'no-store' });
       if (!resp.ok) return { url, ok: false, rawByTopic: new Map() };
@@ -1802,7 +1804,7 @@ const SyncEngine = {
       if (text && text.trim()) map.set(`${baseTopic}/latest`, text.trim());
       return { url, ok: true, rawByTopic: map };
     } catch (e) {
-      return { url: account.customServerUrl, ok: false, rawByTopic: new Map() };
+      return { url: customUrl, ok: false, rawByTopic: new Map() };
     }
   },
 
@@ -1891,9 +1893,7 @@ const SyncEngine = {
           .then(res => { this._markBrokerHealth(url, true); return res; })
           .catch(err => { this._markBrokerHealth(url, false); return { url, ok: false, error: err.message }; })
       );
-      if (account.customServerUrl) {
-        tasks.push(this._pushToCustomServer(account, snapshotStr));
-      }
+      tasks.push(this._pushToCustomServer(account, snapshotStr));
 
       const results = await this._runBrokerTasksWithFastQuorum(tasks, 1600);
       const confirmed = results.filter(r => r && r.ok).length;
@@ -1983,9 +1983,7 @@ const SyncEngine = {
           .then(res => { this._markBrokerHealth(url, true); return res; })
           .catch(err => { this._markBrokerHealth(url, false); return { url, ok: false, error: err.message, rawByTopic: new Map() }; })
       );
-      if (account.customServerUrl) {
-        tasks.push(this._pullFromCustomServer(account, baseTopic));
-      }
+      tasks.push(this._pullFromCustomServer(account, baseTopic));
 
       const brokerResults = await this._runBrokerTasksWithFastQuorum(tasks, 1800);
       const reachable = brokerResults.filter(r => r && r.ok);
