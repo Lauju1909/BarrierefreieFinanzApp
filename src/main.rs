@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
-const APP_VERSION: &str = "6.9.93";
+const APP_VERSION: &str = "6.9.94";
 const BASE_PORT: u16 = 48123;
 const MAX_PORT_OFFSET: u16 = 15;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
