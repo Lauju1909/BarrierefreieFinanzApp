@@ -1887,15 +1887,20 @@ const SyncEngine = {
       const metaStr = JSON.stringify(encMeta);
       const notifyStr = JSON.stringify(encNotify);
 
-      const targetBrokers = this._getActiveBrokersForCall();
-      const tasks = targetBrokers.map(url =>
-        this._pushToSingleBroker(url, baseTopic, myDeviceId, snapshotStr, metaStr, notifyStr)
-          .then(res => { this._markBrokerHealth(url, true); return res; })
-          .catch(err => { this._markBrokerHealth(url, false); return { url, ok: false, error: err.message }; })
-      );
-      tasks.push(this._pushToCustomServer(account, snapshotStr));
-
-      const results = await this._runBrokerTasksWithFastQuorum(tasks, 1600);
+      // PRIMÄR: Privater Contabo-VPS E2EE-HTTPS-Server (kein altes MQTT-Geister-Rauschen mehr!)
+      const customRes = await this._pushToCustomServer(account, snapshotStr);
+      let results;
+      if (customRes && customRes.ok) {
+        results = [customRes];
+      } else {
+        const targetBrokers = this._getActiveBrokersForCall();
+        const tasks = targetBrokers.map(url =>
+          this._pushToSingleBroker(url, baseTopic, myDeviceId, snapshotStr, metaStr, notifyStr)
+            .then(res => { this._markBrokerHealth(url, true); return res; })
+            .catch(err => { this._markBrokerHealth(url, false); return { url, ok: false, error: err.message }; })
+        );
+        results = await this._runBrokerTasksWithFastQuorum(tasks, 1600);
+      }
       const confirmed = results.filter(r => r && r.ok).length;
       const totalTargets = results.length;
 
@@ -1977,15 +1982,20 @@ const SyncEngine = {
         onStatusUpdate('connecting', `☁️ Suche neuesten Stand für Konto „${account.displayUsername}“ auf allen Sync-Servern...`);
       }
 
-      const targetBrokers = (isInitialLogin || forcePull) ? this.BROKERS.slice() : this._getActiveBrokersForCall();
-      const tasks = targetBrokers.map(url =>
-        this._pullFromSingleBroker(url, baseTopic, myDeviceId)
-          .then(res => { this._markBrokerHealth(url, true); return res; })
-          .catch(err => { this._markBrokerHealth(url, false); return { url, ok: false, error: err.message, rawByTopic: new Map() }; })
-      );
-      tasks.push(this._pullFromCustomServer(account, baseTopic));
-
-      const brokerResults = await this._runBrokerTasksWithFastQuorum(tasks, 1800);
+      // PRIMÄR: Privater Contabo-VPS E2EE-HTTPS-Server (verhindert alte Geister-Snapshots von fremden MQTT-Brokern!)
+      const customPull = await this._pullFromCustomServer(account, baseTopic);
+      let brokerResults;
+      if (customPull && customPull.ok && customPull.rawByTopic && customPull.rawByTopic.size > 0) {
+        brokerResults = [customPull];
+      } else {
+        const targetBrokers = (isInitialLogin || forcePull) ? this.BROKERS.slice() : this._getActiveBrokersForCall();
+        const tasks = targetBrokers.map(url =>
+          this._pullFromSingleBroker(url, baseTopic, myDeviceId)
+            .then(res => { this._markBrokerHealth(url, true); return res; })
+            .catch(err => { this._markBrokerHealth(url, false); return { url, ok: false, error: err.message, rawByTopic: new Map() }; })
+        );
+        brokerResults = await this._runBrokerTasksWithFastQuorum(tasks, 1800);
+      }
       const reachable = brokerResults.filter(r => r && r.ok);
 
       if (reachable.length === 0) {
